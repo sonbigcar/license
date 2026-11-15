@@ -122,7 +122,7 @@
         "fullName": "Đoàn Sơn",
         "machineId": "HWID-1792943744297",
         "registeredAt": "2026-10-25T15:55:44.297Z",
-        "lastActive": "2026-11-13T02:45:12.510Z",
+        "lastActive": "2026-11-13T02:45:12.51Z",
         "app": "PHẦN MỀM QUẢN LÝ CÔNG VIỆC",
         "status": "Active"
       },
@@ -158,8 +158,26 @@
     "max_accounts": 50,
     "max_machines": 50,
     "status": "active",
-    "registered_accounts": [],
+    "registered_accounts": [
+      {
+        "machineId": "DS-92CB-7F2D",
+        "machine_id": "DS-92CB-7F2D",
+        "hwid": "DS-92CB-7F2D",
+        "machine_name": "ADMINISTRATOR",
+        "name": "ADMINISTRATOR",
+        "username": "ACER",
+        "user": "ACER",
+        "fullName": "ACER",
+        "revit_version": "2025",
+        "os_info": "Windows",
+        "app": "Revit Add-in",
+        "registeredAt": "2026-11-15T05:33:43.196Z",
+        "lastActive": "2026-11-15T05:33:43.196Z",
+        "last_checked_at": "2026-11-15T05:33:43.196Z",
+        "status": "Active"
+      }
+    ],
     "activations": [],
-    "updated_at": "2026-11-15T05:33:13.917Z"
+    "updated_at": "2026-11-15T05:33:43.196Z"
   }
 }
