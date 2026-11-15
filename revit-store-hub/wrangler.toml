@@ -12,3 +12,14 @@ R2_ACCOUNT_ID = "c917ff6971879a30b972dda116de6ed4"
 R2_BUCKET_NAME = "revit-vault-private"
 R2_ACCESS_KEY_ID = "your_r2_access_key"
 R2_SECRET_ACCESS_KEY = "your_r2_secret_key"
+
+# ---- API v2 (cổng GitHub có kiểm soát quyền) ----
+# Repo website công khai (GitHub Pages của doanson.com)
+SITE_REPO = "sonbigcar/license"
+# Repo RIÊNG TƯ chứa giấy phép, tài khoản, đơn hàng (tạo mới, chọn Private)
+DATA_REPO = "sonbigcar/license-data"
+# Tên đăng nhập được coi là Admin (mật khẩu đặt bằng: npx wrangler secret put ADMIN_PASSWORD)
+ADMIN_USERNAMES = "sonbigcar,admin,admin@doanson.com,doanson"
+# Website được phép gọi API từ trình duyệt
+ALLOWED_ORIGINS = "https://doanson.com,https://www.doanson.com,http://localhost:3000,http://127.0.0.1:3000"
+# Bí mật KHÔNG đặt ở đây — dùng: npx wrangler secret put GITHUB_TOKEN / ADMIN_PASSWORD / SESSION_SECRET

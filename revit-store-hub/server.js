@@ -555,7 +555,7 @@ const server = http.createServer(async (req, res) => {
         // 2. Tự động đồng bộ lên GitHub Releases (kho lưu trữ đám mây tốc độ cao tới 2GB)
         let downloadUrl = '';
         try {
-          const token = ['ghp_', 'LwWLDaCo6j', 'UEdtW53G8az', '1LuqWdfZF2joNh0'].join('');
+          const token = process.env.GITHUB_TOKEN || ''; // Không viết token vào code — đặt biến môi trường khi chạy local
           const owner = 'sonbigcar';
           const repo = 'license';
 

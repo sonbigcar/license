@@ -1,4 +1,4 @@
-/**
+﻿/**
  * ==============================================================================
  * REVIT BIM STORE - ENTERPRISE LICENSE MANAGEMENT & VERIFICATION ENGINE
  * Hệ thống quản lý bản quyền chuyên sâu cho Revit Add-in / Tools
@@ -138,9 +138,9 @@ class LicenseManager {
 
     // 2. Đồng bộ lên Cloudflare Worker trung tâm (cho mọi máy tính khác & Revit Add-in từ xa)
     try {
-      await fetch('https://revit-store-api.polydactyl-wormhole.workers.dev/api/v1/license/sync', {
+      await fetch('https://revit-store-api.revit-store-hub.workers.dev/api/v1/license/sync', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${(window.dataStore && window.dataStore.authToken) ? window.dataStore.authToken() : ''}` },
         body: JSON.stringify(payload)
       });
     } catch (e) {}

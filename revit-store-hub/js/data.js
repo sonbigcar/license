@@ -1,4 +1,4 @@
-/**
+﻿/**
  * ==============================================================================
  * REVIT BIM STORE - DATA STORE & SUPABASE REPOSITORY ADAPTER
  * Hỗ trợ Revit Tools, Revit Family, Project Templates, Video Reviews & Admin CRUD
@@ -179,7 +179,8 @@ class BatchSyncManager {
     this.deletedLicenseTombstones.delete(key);
     if (id) this.deletedLicenseTombstones.delete(id);
     this.pendingLicenseDeletions.delete(key);
-    this.pendingLicenseUpdates.set(key, lic);
+    // Lưu bản sao để mỗi lần sửa là 1 phiên bản riêng (không bị mất nếu sửa tiếp trong lúc đang đồng bộ)
+    this.pendingLicenseUpdates.set(key, { ...lic });
 
     this.persistState();
     this.scheduleBatchFlush(15000);
@@ -331,14 +332,18 @@ class BatchSyncManager {
           showBtn: false
         });
 
-        await this.dataStore.syncLicensesVaultBatchToGitHub(licUpdates, licDeletions);
+        const vaultResult = await this.dataStore.syncLicensesVaultBatchToGitHub(licUpdates, licDeletions);
+        if (!vaultResult || !vaultResult.success) {
+          // GIỮ NGUYÊN hàng đợi để thử lại — trước đây lỗi bị bỏ qua và thay đổi của Admin bị mất
+          throw new Error((vaultResult && vaultResult.message) || 'Ghi kho giấy phép lên GitHub thất bại');
+        }
 
         if (licDeletions.length > 0) {
           const batchDelPayload = { license_keys: licDeletions };
           try {
-            await fetch('https://revit-store-api.polydactyl-wormhole.workers.dev/api/v1/license/batch-delete', {
+            await fetch('https://revit-store-api.revit-store-hub.workers.dev/api/v1/license/batch-delete', {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${(window.dataStore && window.dataStore.authToken) ? window.dataStore.authToken() : ''}` },
               body: JSON.stringify(batchDelPayload)
             });
           } catch(e) {}
@@ -354,9 +359,9 @@ class BatchSyncManager {
         if (licUpdates.length > 0) {
           for (const lic of licUpdates) {
             try {
-              fetch('https://revit-store-api.polydactyl-wormhole.workers.dev/api/v1/license/sync', {
+              fetch('https://revit-store-api.revit-store-hub.workers.dev/api/v1/license/sync', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${(window.dataStore && window.dataStore.authToken) ? window.dataStore.authToken() : ''}` },
                 body: JSON.stringify(lic)
               }).catch(() => {});
               fetch('/api/v1/license/sync', {
@@ -370,7 +375,10 @@ class BatchSyncManager {
 
         licDeletions.forEach(k => this.pendingLicenseDeletions.delete(k));
         licUpdates.forEach(l => {
-          if (l && l.license_key) this.pendingLicenseUpdates.delete(l.license_key.trim().toUpperCase());
+          if (!l || !l.license_key) return;
+          const k = l.license_key.trim().toUpperCase();
+          // Chỉ xóa khỏi hàng đợi nếu Admin không sửa tiếp license này trong lúc đang đồng bộ
+          if (this.pendingLicenseUpdates.get(k) === l) this.pendingLicenseUpdates.delete(k);
         });
         this.persistState();
       }
@@ -471,10 +479,10 @@ class BatchSyncManager {
 
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
       try {
-        const res = await fetch(`https://api.github.com/repos/${owner}/${repo}/issues/${issueNumber}`, {
+        const res = await fetch(`${this.dataStore.GH_PROXY}/issues/${issueNumber}`, {
           method: 'PATCH',
           headers: {
-            'Authorization': `token ${token}`,
+            'Authorization': `Bearer ${this.dataStore.authToken()}`,
             'Content-Type': 'application/json'
           },
           body: JSON.stringify({
@@ -573,15 +581,16 @@ class BatchSyncManager {
 class DataStore {
   constructor() {
     this.STORAGE_PREFIX = 'revit_hub_';
-    // Khởi tạo cấu hình đồng bộ GitHub (lấy từ localStorage hoặc token cấu hình hệ thống)
-    const savedToken = localStorage.getItem('revit_hub_gh_token');
-    // Token dự phòng lắp ráp lúc thực thi tránh Push Protection chặn commit
-    const defaultTokenParts = ['ghp_', 'LwWLDaCo6j', 'UEdtW53G8az', '1LuqWdfZF2joNh0'];
+    // KHÔNG còn token GitHub trong trình duyệt. Mọi đọc/ghi đi qua Cloudflare Worker (API v2),
+    // Worker giữ token và kiểm tra quyền theo phiên đăng nhập.
+    try { localStorage.removeItem('revit_hub_gh_token'); } catch (e) {}
+    this.API_BASE = window.REVIT_HUB_API_BASE || 'https://revit-store-api.revit-store-hub.workers.dev';
+    this.GH_PROXY = this.API_BASE + '/api/v2/gh';
     this.GITHUB_CONFIG = {
       owner: 'sonbigcar',
       repo: 'license',
       path: 'revit-store-hub/data/products.json',
-      token: savedToken || defaultTokenParts.join('')
+      token: 'via-worker' // giữ giá trị khác rỗng để các hàm cũ vẫn chạy; xác thực thật nằm ở authToken()
     };
     this.batchSync = new BatchSyncManager(this);
     this.initDefaultData();
@@ -591,6 +600,26 @@ class DataStore {
     this.fetchRemoteOrders();
     this.fetchRemoteAccounts();
     this.fetchRemoteLicensesVault();
+  }
+
+  /** Phiên đăng nhập do Worker cấp (lưu khi đăng nhập trong auth.js) */
+  authToken() {
+    try { return localStorage.getItem('revit_hub_session_token') || ''; } catch (e) { return ''; }
+  }
+
+  isAdminSession() {
+    const u = (window.authManager && window.authManager.getCurrentUser()) || null;
+    return Boolean(u && u.role === 'admin' && this.authToken());
+  }
+
+  async apiPost(path, body) {
+    const res = await fetch(this.API_BASE + path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(this.authToken() ? { 'Authorization': `Bearer ${this.authToken()}` } : {}) },
+      body: JSON.stringify(body || {})
+    });
+    const data = await res.json().catch(() => ({}));
+    return { ok: res.ok, status: res.status, data };
   }
 
   hasPendingSync() {
@@ -652,9 +681,9 @@ class DataStore {
     // 1. Ưu tiên cao nhất: Lấy trực tiếp từ GitHub Contents API (0 giây cache, thời gian thực 100%)
     if (token) {
       try {
-        const res = await fetch(`https://api.github.com/repos/${owner}/${repo}/contents/${path}?ref=main&t=${Date.now()}`, {
+        const res = await fetch(`${this.GH_PROXY}/contents/${path}?ref=main&t=${Date.now()}`, {
           headers: {
-            'Authorization': `token ${token}`
+            'Authorization': `Bearer ${this.authToken()}`
           },
           cache: 'no-store'
         });
@@ -706,12 +735,12 @@ class DataStore {
     if (!token) return { success: false, message: 'Chưa cấu hình GitHub Token' };
 
     try {
-      const apiUrl = `https://api.github.com/repos/${owner}/${repo}/contents/${path}`;
+      const apiUrl = `${this.GH_PROXY}/contents/${path}`;
       let sha = null;
       try {
         const getRes = await fetch(apiUrl + `?ref=main&t=${Date.now()}`, {
           headers: {
-            'Authorization': `token ${token}`
+            'Authorization': `Bearer ${this.authToken()}`
           }
         });
         if (getRes.ok) {
@@ -738,7 +767,7 @@ class DataStore {
       const putRes = await fetch(apiUrl, {
         method: 'PUT',
         headers: {
-          'Authorization': `token ${token}`,
+          'Authorization': `Bearer ${this.authToken()}`,
           'Content-Type': 'application/json'
         },
         body: JSON.stringify(putBody)
@@ -766,9 +795,9 @@ class DataStore {
     // 1. Ưu tiên cao nhất: GitHub Contents API với Token (0 giây delay, CORS chuẩn, real-time từ Git HEAD)
     if (token) {
       try {
-        const res = await fetch(`https://api.github.com/repos/${owner}/${repo}/contents/${path}?ref=main&t=${Date.now()}`, {
+        const res = await fetch(`${this.GH_PROXY}/contents/${path}?ref=main&t=${Date.now()}`, {
           headers: {
-            'Authorization': `token ${token}`
+            'Authorization': `Bearer ${this.authToken()}`
           },
           cache: 'no-store'
         });
@@ -837,14 +866,14 @@ class DataStore {
     if (!token) return { success: false, message: 'Chưa cấu hình GitHub Token' };
 
     try {
-      const apiUrl = `https://api.github.com/repos/${owner}/${repo}/contents/${path}`;
+      const apiUrl = `${this.GH_PROXY}/contents/${path}`;
 
       // 1. Lấy SHA của file hiện tại trên GitHub
       let sha = null;
       try {
         const getRes = await fetch(apiUrl + `?ref=main&t=${Date.now()}`, {
           headers: {
-            'Authorization': `token ${token}`
+            'Authorization': `Bearer ${this.authToken()}`
           }
         });
         if (getRes.ok) {
@@ -873,7 +902,7 @@ class DataStore {
       const putRes = await fetch(apiUrl, {
         method: 'PUT',
         headers: {
-          'Authorization': `token ${token}`,
+          'Authorization': `Bearer ${this.authToken()}`,
           'Content-Type': 'application/json'
         },
         body: JSON.stringify(putBody)
@@ -1092,7 +1121,6 @@ class DataStore {
         id: 'acc-admin-01',
         email: 'admin@doanson.com',
         username: 'sonbigcar',
-        password: 'Son190799',
         full_name: 'Đoàn Thanh Sơn (Admin)',
         phone: '0908123456',
         company: 'DoanSon BIM Studio',
@@ -1215,9 +1243,9 @@ class DataStore {
     if (!token) return this.getAccounts();
 
     try {
-      const res = await fetch(`https://api.github.com/repos/${owner}/${repo}/issues?state=all&per_page=100&t=${Date.now()}`, {
+      const res = await fetch(`${this.GH_PROXY}/issues?state=all&per_page=100&t=${Date.now()}`, {
         headers: {
-          'Authorization': `token ${token}`
+          'Authorization': `Bearer ${this.authToken()}`
         }
       });
 
@@ -1228,7 +1256,6 @@ class DataStore {
           id: 'acc-admin-01',
           email: 'admin@doanson.com',
           username: 'sonbigcar',
-          password: 'Son190799',
           full_name: 'Đoàn Thanh Sơn (Admin)',
           phone: '0908123456',
           company: 'DoanSon BIM Studio',
@@ -1352,10 +1379,10 @@ class DataStore {
       ].join('\n');
 
       if (account.github_issue_number) {
-        const patchRes = await fetch(`https://api.github.com/repos/${owner}/${repo}/issues/${account.github_issue_number}`, {
+        const patchRes = await fetch(`${this.GH_PROXY}/issues/${account.github_issue_number}`, {
           method: 'PATCH',
           headers: {
-            'Authorization': `token ${token}`,
+            'Authorization': `Bearer ${this.authToken()}`,
             'Content-Type': 'application/json'
           },
           body: JSON.stringify({
@@ -1366,10 +1393,10 @@ class DataStore {
         });
         if (patchRes.ok) return { success: true };
       } else {
-        const postRes = await fetch(`https://api.github.com/repos/${owner}/${repo}/issues`, {
+        const postRes = await fetch(`${this.GH_PROXY}/issues`, {
           method: 'POST',
           headers: {
-            'Authorization': `token ${token}`,
+            'Authorization': `Bearer ${this.authToken()}`,
             'Content-Type': 'application/json'
           },
           body: JSON.stringify({ title, body })
@@ -1385,6 +1412,8 @@ class DataStore {
           }
           return { success: true, issue_number: issueData.number };
         }
+        const errData = await postRes.json().catch(() => ({}));
+        return { success: false, status: postRes.status, message: errData.message || errData.error };
       }
     } catch (e) {
       console.warn('[Sync Account] Lỗi lưu tài khoản lên cloud:', e.message);
@@ -1396,10 +1425,10 @@ class DataStore {
     const { owner, repo, token } = this.GITHUB_CONFIG;
     if (!token || !issueNumber) return false;
     try {
-      const res = await fetch(`https://api.github.com/repos/${owner}/${repo}/issues/${issueNumber}`, {
+      const res = await fetch(`${this.GH_PROXY}/issues/${issueNumber}`, {
         method: 'PATCH',
         headers: {
-          'Authorization': `token ${token}`,
+          'Authorization': `Bearer ${this.authToken()}`,
           'Content-Type': 'application/json'
         },
         body: JSON.stringify({
@@ -1466,10 +1495,10 @@ class DataStore {
     try {
       const title = `[CUSTOM REQUEST] ${req.customer_name} - ${req.service_type}`;
       const body = `### ✍️ Yêu Cầu Thuê Lập Trình & Thiết Kế Mới\n- **Khách hàng:** ${req.customer_name}\n- **Email:** ${req.contact_email}\n- **SĐT:** ${req.phone || 'Chưa cung cấp'}\n- **Loại dịch vụ:** ${req.service_type}\n- **Tiêu đề:** ${req.title}\n- **Mô tả chi tiết:**\n${req.description}\n\n<!-- REQUEST_DATA_JSON_START -->${JSON.stringify(req)}<!-- REQUEST_DATA_JSON_END -->`;
-      await fetch(`https://api.github.com/repos/${owner}/${repo}/issues`, {
+      await fetch(`${this.GH_PROXY}/issues`, {
         method: 'POST',
         headers: {
-          'Authorization': `token ${token}`,
+          'Authorization': `Bearer ${this.authToken()}`,
           'Content-Type': 'application/json'
         },
         body: JSON.stringify({ title, body })
@@ -1543,10 +1572,10 @@ class DataStore {
 
         if (order.github_issue_number) {
           // Cập nhật đơn hàng đã có trên GitHub
-          const patchRes = await fetch(`https://api.github.com/repos/${owner}/${repo}/issues/${order.github_issue_number}`, {
+          const patchRes = await fetch(`${this.GH_PROXY}/issues/${order.github_issue_number}`, {
             method: 'PATCH',
             headers: {
-              'Authorization': `token ${token}`,
+              'Authorization': `Bearer ${this.authToken()}`,
               'Content-Type': 'application/json'
             },
             body: JSON.stringify({
@@ -1558,10 +1587,10 @@ class DataStore {
           if (patchRes.ok) return { success: true, issue_number: order.github_issue_number };
         } else {
           // Tạo mới đơn hàng trên GitHub
-          const postRes = await fetch(`https://api.github.com/repos/${owner}/${repo}/issues`, {
+          const postRes = await fetch(`${this.GH_PROXY}/issues`, {
             method: 'POST',
             headers: {
-              'Authorization': `token ${token}`,
+              'Authorization': `Bearer ${this.authToken()}`,
               'Content-Type': 'application/json'
             },
             body: JSON.stringify({
@@ -1601,10 +1630,10 @@ class DataStore {
     const { owner, repo, token } = this.GITHUB_CONFIG;
     if (!token || !issueNumber) return false;
     try {
-      const res = await fetch(`https://api.github.com/repos/${owner}/${repo}/issues/${issueNumber}`, {
+      const res = await fetch(`${this.GH_PROXY}/issues/${issueNumber}`, {
         method: 'PATCH',
         headers: {
-          'Authorization': `token ${token}`,
+          'Authorization': `Bearer ${this.authToken()}`,
           'Content-Type': 'application/json'
         },
         body: JSON.stringify({
@@ -1631,9 +1660,9 @@ class DataStore {
     if (!token) return this.getOrders();
 
     try {
-      const res = await fetch(`https://api.github.com/repos/${owner}/${repo}/issues?state=all&per_page=100&t=${Date.now()}`, {
+      const res = await fetch(`${this.GH_PROXY}/issues?state=all&per_page=100&t=${Date.now()}`, {
         headers: {
-          'Authorization': `token ${token}`
+          'Authorization': `Bearer ${this.authToken()}`
         }
       });
 
@@ -1724,9 +1753,9 @@ class DataStore {
     if (!token) return this.getCustomRequests();
 
     try {
-      const res = await fetch(`https://api.github.com/repos/${owner}/${repo}/issues?state=all&per_page=100&t=${Date.now()}`, {
+      const res = await fetch(`${this.GH_PROXY}/issues?state=all&per_page=100&t=${Date.now()}`, {
         headers: {
-          'Authorization': `token ${token}`
+          'Authorization': `Bearer ${this.authToken()}`
         }
       });
 
@@ -2215,9 +2244,9 @@ class DataStore {
 
     // 2. Đồng bộ lên Cloudflare Worker trung tâm
     try {
-      await fetch('https://revit-store-api.polydactyl-wormhole.workers.dev/api/v1/license/delete', {
+      await fetch('https://revit-store-api.revit-store-hub.workers.dev/api/v1/license/delete', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${(window.dataStore && window.dataStore.authToken) ? window.dataStore.authToken() : ''}` },
         body: JSON.stringify({ license_key: upperKey })
       });
     } catch(e) {}
@@ -2490,9 +2519,9 @@ class DataStore {
     // 1. Ưu tiên cao nhất: Lấy trực tiếp từ GitHub Contents API (0 giây cache, thời gian thực 100%)
     if (token) {
       try {
-        const res = await fetch(`https://api.github.com/repos/${owner}/${repo}/contents/${path}?ref=main&t=${Date.now()}`, {
+        const res = await fetch(`${this.GH_PROXY}/contents/${path}?ref=main&t=${Date.now()}`, {
           headers: {
-            'Authorization': `token ${token}`
+            'Authorization': `Bearer ${this.authToken()}`
           },
           cache: 'no-store'
         });
@@ -2540,12 +2569,12 @@ class DataStore {
     if (!token) return { success: false, message: 'Chưa cấu hình GitHub Token' };
 
     try {
-      const apiUrl = `https://api.github.com/repos/${owner}/${repo}/contents/${path}`;
+      const apiUrl = `${this.GH_PROXY}/contents/${path}`;
       let sha = null;
       try {
         const getRes = await fetch(apiUrl + `?ref=main&t=${Date.now()}`, {
           headers: {
-            'Authorization': `token ${token}`
+            'Authorization': `Bearer ${this.authToken()}`
           }
         });
         if (getRes.ok) {
@@ -2572,7 +2601,7 @@ class DataStore {
       const putRes = await fetch(apiUrl, {
         method: 'PUT',
         headers: {
-          'Authorization': `token ${token}`,
+          'Authorization': `Bearer ${this.authToken()}`,
           'Content-Type': 'application/json'
         },
         body: JSON.stringify(putBody)
@@ -2601,7 +2630,6 @@ class DataStore {
         id: 'acc-admin-01',
         email: 'admin@doanson.com',
         username: 'sonbigcar',
-        password: 'Son190799',
         full_name: 'Đoàn Thanh Sơn (Admin)',
         phone: '0908123456',
         company: 'DoanSon BIM Studio',
@@ -2706,9 +2734,9 @@ class DataStore {
     // 1. Kiểm tra SHA nếu file đã tồn tại trên nhánh main (với no-store và timestamp chống cache)
     let sha = null;
     try {
-      const getRes = await fetch(`https://api.github.com/repos/${owner}/${repo}/contents/${filePath}?ref=main&t=${Date.now()}`, {
+      const getRes = await fetch(`${this.GH_PROXY}/contents/${filePath}?ref=main&t=${Date.now()}`, {
         headers: {
-          'Authorization': `token ${token}`
+          'Authorization': `Bearer ${this.authToken()}`
         },
         cache: 'no-store'
       });
@@ -2729,10 +2757,10 @@ class DataStore {
     };
     if (sha) putBody.sha = sha;
 
-    let uploadRes = await fetch(`https://api.github.com/repos/${owner}/${repo}/contents/${filePath}`, {
+    let uploadRes = await fetch(`${this.GH_PROXY}/contents/${filePath}`, {
       method: 'PUT',
       headers: {
-        'Authorization': `token ${token}`,
+        'Authorization': `Bearer ${this.authToken()}`,
         'Content-Type': 'application/json'
       },
       body: JSON.stringify(putBody)
@@ -2748,9 +2776,9 @@ class DataStore {
       if (errMsg.includes('sha') || uploadRes.status === 422 || uploadRes.status === 409) {
         console.warn('[Upload] Phát hiện lỗi SHA từ GitHub, đang tự động lấy SHA mới nhất để cập nhật lại...');
         try {
-          const reGetRes = await fetch(`https://api.github.com/repos/${owner}/${repo}/contents/${filePath}?ref=main&_bust=${Date.now()}`, {
+          const reGetRes = await fetch(`${this.GH_PROXY}/contents/${filePath}?ref=main&_bust=${Date.now()}`, {
             headers: {
-              'Authorization': `token ${token}`
+              'Authorization': `Bearer ${this.authToken()}`
             },
             cache: 'no-store'
           });
@@ -2759,10 +2787,10 @@ class DataStore {
             if (reInfo && reInfo.sha) {
               putBody.sha = reInfo.sha;
               console.log('[Upload] Thử lại PUT với SHA vừa lấy:', reInfo.sha);
-              uploadRes = await fetch(`https://api.github.com/repos/${owner}/${repo}/contents/${filePath}`, {
+              uploadRes = await fetch(`${this.GH_PROXY}/contents/${filePath}`, {
                 method: 'PUT',
                 headers: {
-                  'Authorization': `token ${token}`,
+                  'Authorization': `Bearer ${this.authToken()}`,
                   'Content-Type': 'application/json'
                 },
                 body: JSON.stringify(putBody)
@@ -2784,10 +2812,10 @@ class DataStore {
           putBody.message = `Upload software asset (new version): ${targetFileName}`;
 
           console.log(`[Upload] Tự động tạo bản phát hành mới: ${targetFileName}`);
-          uploadRes = await fetch(`https://api.github.com/repos/${owner}/${repo}/contents/${filePath}`, {
+          uploadRes = await fetch(`${this.GH_PROXY}/contents/${filePath}`, {
             method: 'PUT',
             headers: {
-              'Authorization': `token ${token}`,
+              'Authorization': `Bearer ${this.authToken()}`,
               'Content-Type': 'application/json'
             },
             body: JSON.stringify(putBody)
@@ -2908,12 +2936,12 @@ class DataStore {
       if (token && dataUrl && dataUrl.includes(',')) {
         const base64Data = dataUrl.split(',')[1];
         const filePath = `revit-store-hub/assets/uploads/${safeName}`;
-        const apiUrl = `https://api.github.com/repos/${owner}/${repo}/contents/${filePath}`;
+        const apiUrl = `${this.GH_PROXY}/contents/${filePath}`;
         
         const ghRes = await fetch(apiUrl, {
           method: 'PUT',
           headers: {
-            'Authorization': `token ${token}`,
+            'Authorization': `Bearer ${this.authToken()}`,
             'Content-Type': 'application/json'
           },
           body: JSON.stringify({
@@ -3114,40 +3142,38 @@ class DataStore {
     const { owner, repo, token } = this.GITHUB_CONFIG;
     const pathInRepo = 'revit-store-hub/data/licenses_vault.json';
     let vault = null;
+    // Chỉ khi đọc được bản real-time từ GitHub API mới được phép XÓA license local không có trên server.
+    // Nguồn dự phòng (raw CDN cache ~5 phút, file tĩnh trên host) có thể là bản CŨ → chỉ dùng để hiển thị.
+    let vaultIsAuthoritative = false;
 
-    // 1. Ưu tiên cao: Lấy trực tiếp từ GitHub Contents API (0s cache với GitHub Token, tránh lỗi 302 redirect của raw header)
-    if (token) {
+    // 1. Admin: đọc toàn bộ vault real-time qua Worker (Worker kiểm tra phiên Admin)
+    if (this.isAdminSession()) {
       try {
-        const res = await fetch(`https://api.github.com/repos/${owner}/${repo}/contents/${pathInRepo}?ref=main&t=${Date.now()}`, {
-          headers: {
-            'Authorization': `token ${token}`
-          },
+        const res = await fetch(`${this.GH_PROXY}/contents/${pathInRepo}?ref=main&t=${Date.now()}`, {
+          headers: { 'Authorization': `Bearer ${this.authToken()}` },
           cache: 'no-store'
         });
         if (res.ok) {
           const fileData = await res.json();
           vault = this.decodeGitHubContent(fileData);
+          vaultIsAuthoritative = Boolean(vault && typeof vault === 'object' && !Array.isArray(vault));
         }
       } catch (e) {
-        console.warn('Lỗi fetch GitHub Contents licenses_vault:', e.message);
+        console.warn('Lỗi tải licenses vault qua Worker:', e.message);
       }
-    }
-
-    // 2. Dự phòng: raw.githubusercontent.com và file local
-    if (!vault || typeof vault !== 'object') {
-      const candidateUrls = [
-        `https://raw.githubusercontent.com/${owner}/${repo}/main/${pathInRepo}?t=${Date.now()}`,
-        `data/licenses_vault.json?t=${Date.now()}`
-      ];
-      for (const url of candidateUrls) {
-        try {
-          const res = await fetch(url, { cache: 'no-store' });
-          if (res.ok) {
-            vault = await res.json();
-            if (vault && typeof vault === 'object') break;
+    } else {
+      // 2. Khách hàng: chỉ tra đúng các key của mình (vault không còn công khai)
+      try {
+        const myKeys = Array.from(new Set((this.get('licenses') || [])
+          .map(l => l && l.license_key && l.license_key.trim().toUpperCase()).filter(Boolean))).slice(0, 20);
+        if (myKeys.length) {
+          vault = {};
+          for (const k of myKeys) {
+            const r = await this.apiPost('/api/v2/license/get', { license_key: k });
+            if (r.ok && r.data && r.data.entry) vault[k] = r.data.entry;
           }
-        } catch (e) {}
-      }
+        }
+      } catch (e) {}
     }
 
     if (!vault || typeof vault !== 'object') {
@@ -3187,17 +3213,21 @@ class DataStore {
       if (!lic || !lic.license_key) return false;
       const upper = lic.license_key.trim().toUpperCase();
       if (this.batchSync && this.batchSync.isLicenseDeleted(upper)) return false;
+      // Nguồn không real-time → KHÔNG xóa gì cả (trước đây đây là nguyên nhân license mới tạo bị biến mất)
+      if (!vaultIsAuthoritative) return true;
       const isPending = this.batchSync && this.batchSync.pendingLicenseUpdates && this.batchSync.pendingLicenseUpdates.has(upper);
       return validVaultKeys.has(upper) || orderLicenseKeys.has(upper) || isPending;
     });
 
     // AUTO-HEALING: Nếu có license hợp lệ từ đơn hàng hoặc local chưa có trong vault, tự động bổ sung vào vault
-    let vaultNeedsPush = false;
+    // Chỉ đẩy ĐÚNG các license còn thiếu (qua hàng đợi), không ghi đè toàn bộ vault bằng bản local.
+    const missingLicenses = [];
     storedLicenses.forEach(lic => {
       if (!lic || !lic.license_key) return;
       const upper = lic.license_key.trim().toUpperCase();
       if (this.batchSync && this.batchSync.isLicenseDeleted(upper)) return;
       if (!vault[upper]) {
+        if (vaultIsAuthoritative) missingLicenses.push(lic);
         const slots = Number(lic.max_machines || lic.max_accounts || 2);
         vault[upper] = {
           allowed_modules: lic.allowed_modules || ['MEP-ALL'],
@@ -3211,9 +3241,9 @@ class DataStore {
           updated_at: new Date().toISOString()
         };
         validVaultKeys.add(upper);
-        vaultNeedsPush = true;
       }
     });
+    const vaultSyncedAt = new Date().toISOString();
 
     for (const [key, vData] of Object.entries(vault)) {
       if (!vData || typeof vData !== 'object') continue;
@@ -3281,6 +3311,14 @@ class DataStore {
 
         storedLicenses[existingIdx].activations = normalizedActivations;
         storedLicenses[existingIdx].registered_accounts = regAccounts;
+        if (vaultIsAuthoritative) storedLicenses[existingIdx]._vault_synced_at = vaultSyncedAt;
+        if (Array.isArray(vData.blocked_machines) && !hasPendingAdminUpdate) {
+          storedLicenses[existingIdx].blocked_machines = vData.blocked_machines;
+        }
+        // Khôi phục thông tin khách hàng từ vault nếu local bị thiếu / là giá trị mặc định
+        ['user_id', 'user_name', 'user_email', 'company', 'product_id', 'product_name', 'order_id', 'order_code'].forEach(f => {
+          if (vData[f] && !storedLicenses[existingIdx][f]) storedLicenses[existingIdx][f] = vData[f];
+        });
         if (!hasPendingAdminUpdate) {
           if (vData.allowed_modules) storedLicenses[existingIdx].allowed_modules = vData.allowed_modules;
           if (vData.plan_name) storedLicenses[existingIdx].plan_name = vData.plan_name;
@@ -3307,38 +3345,42 @@ class DataStore {
         }
 
         const vSlots = Number(vData.max_machines || vData.max_accounts || 3);
+        // Ưu tiên thông tin khách hàng đã lưu trong vault (từ bản vá 2026-11-15), sau đó mới đoán
         storedLicenses.push({
-          id: 'lic-vault-' + upperKey.replace(/[^A-Z0-9]/g, '-'),
+          id: vData.id || ('lic-vault-' + upperKey.replace(/[^A-Z0-9]/g, '-')),
           license_key: upperKey,
-          user_id: matchedAcc ? matchedAcc.id : (firstUser ? firstUser.username : 'acc-vault'),
-          user_name: matchedAcc ? matchedAcc.full_name : (firstUser ? (firstUser.fullName || firstUser.username) : 'Khách Hàng DoanSon'),
-          user_email: matchedAcc ? matchedAcc.email : (firstUser ? `${firstUser.username}@gmail.com` : 'khachhang@doanson.com'),
-          company: matchedAcc ? (matchedAcc.company || 'DoanSon BIM') : 'Cá nhân',
-          product_id: 'tool-vault-' + upperKey.toLowerCase(),
-          product_name: vData.plan_name || 'Gói Bản Quyền DoanSon Hub',
+          user_id: vData.user_id || (matchedAcc ? matchedAcc.id : (firstUser ? firstUser.username : 'acc-vault')),
+          user_name: vData.user_name || (matchedAcc ? matchedAcc.full_name : (firstUser ? (firstUser.fullName || firstUser.username) : 'Khách Hàng DoanSon')),
+          user_email: vData.user_email || (matchedAcc ? matchedAcc.email : (firstUser ? `${firstUser.username}@gmail.com` : 'khachhang@doanson.com')),
+          company: vData.company || (matchedAcc ? (matchedAcc.company || 'DoanSon BIM') : 'Cá nhân'),
+          product_id: vData.product_id || ('tool-vault-' + upperKey.toLowerCase()),
+          product_name: vData.product_name || vData.plan_name || 'Gói Bản Quyền DoanSon Hub',
+          order_id: vData.order_id,
+          order_code: vData.order_code,
+          note: vData.note,
           plan_name: vData.plan_name || 'Gói Bản Quyền DoanSon Hub',
           allowed_modules: vData.allowed_modules || ['MEP-ALL'],
-          subscription_type: 'yearly',
+          subscription_type: vData.subscription_type || 'yearly',
           max_machines: vSlots,
           max_accounts: vSlots,
           status: vData.status || 'active',
-          start_date: vData.updated_at || new Date().toISOString(),
+          start_date: vData.start_date || vData.updated_at || new Date().toISOString(),
           expiry_date: vData.expiry_date || new Date(Date.now() + 365 * 86400000).toISOString(),
-          download_url: 'downloads/MEP_Routing_Pro_v2.4.0_Setup.exe',
-          version: 'v2.4.0',
+          download_url: vData.download_url || 'downloads/MEP_Routing_Pro_v2.4.0_Setup.exe',
+          version: vData.version || 'v2.4.0',
+          blocked_machines: Array.isArray(vData.blocked_machines) ? vData.blocked_machines : [],
           activations: normalizedActivations,
-          registered_accounts: regAccounts
+          registered_accounts: regAccounts,
+          _vault_synced_at: vaultIsAuthoritative ? vaultSyncedAt : undefined
         });
       }
     }
 
     this.save('licenses', storedLicenses);
 
-    if (vaultNeedsPush) {
-      localStorage.setItem('revit_licenses_vault', JSON.stringify(vault));
-      this.syncLicensesVaultBatchToGitHub(storedLicenses, []).catch(e => {
-        console.warn('Auto sync missing vault keys error:', e);
-      });
+    // Đưa đúng các license còn thiếu vào hàng đợi (có kiểm tra xung đột + thử lại), không ghi trực tiếp song song
+    if (missingLicenses.length > 0 && typeof this.queueLicenseUpdate === 'function') {
+      missingLicenses.forEach(lic => this.queueLicenseUpdate(lic));
     }
 
     // Tự động render lại view nếu đang xem bản quyền
@@ -3353,178 +3395,215 @@ class DataStore {
   }
 
   /**
+   * Gộp danh sách tài khoản/máy đăng ký giữa server (remote) và bản Admin đang sửa (local).
+   * - Local là ý định của Admin: tài khoản nào Admin xóa thì xóa.
+   * - Tài khoản mới đăng ký SAU lần tải vault gần nhất (MyWork / Revit add-in vừa kích hoạt) được giữ lại,
+   *   tránh việc Admin cầm bản cũ ghi đè làm mất các máy vừa kích hoạt.
+   */
+  mergeRegisteredAccounts(remoteList, localList, syncedAt) {
+    const idOf = (a) => String((a && (a.machineId || a.machine_id || a.username)) || '').toLowerCase().trim();
+    const remote = Array.isArray(remoteList) ? remoteList : [];
+    const local = Array.isArray(localList) ? localList : [];
+    const syncedMs = syncedAt ? Date.parse(syncedAt) : NaN;
+    const remoteMap = new Map();
+    remote.forEach(a => { const id = idOf(a); if (id) remoteMap.set(id, a); });
+
+    const result = [];
+    const seen = new Set();
+    local.forEach(a => {
+      const id = idOf(a);
+      if (!id || seen.has(id)) return;
+      seen.add(id);
+      const r = remoteMap.get(id);
+      if (r) {
+        const merged = { ...r, ...a };
+        const rT = Date.parse(r.lastActive || '') || 0;
+        const lT = Date.parse(a.lastActive || '') || 0;
+        if (rT > lT) merged.lastActive = r.lastActive;
+        result.push(merged);
+      } else {
+        result.push(a);
+      }
+    });
+    remote.forEach(a => {
+      const id = idOf(a);
+      if (!id || seen.has(id)) return;
+      const regMs = Date.parse(a.registeredAt || a.registered_at || '') || 0;
+      // Không biết thời điểm đồng bộ → giữ lại cho an toàn; nếu biết → chỉ giữ máy đăng ký mới hơn
+      if (isNaN(syncedMs) || regMs > syncedMs) {
+        seen.add(id);
+        result.push(a);
+      }
+    });
+    return result;
+  }
+
+  /**
+   * Dựng 1 bản ghi vault đầy đủ từ license local + bản ghi đang có trên server.
+   * Lưu kèm thông tin khách hàng để không phụ thuộc localStorage của trình duyệt Admin.
+   */
+  buildVaultEntry(existing, lic) {
+    existing = existing || {};
+    const slots = Number(lic.max_machines || lic.max_accounts || existing.max_machines || existing.max_accounts || 2);
+    const localRegs = (lic.registered_accounts !== undefined)
+      ? lic.registered_accounts
+      : (lic.activations || []).map(a => ({
+          username: a.username || lic.user_name || 'user',
+          fullName: a.machine_name || 'PC-Workstation',
+          machineId: a.machine_id,
+          registeredAt: a.registered_at || new Date().toISOString(),
+          lastActive: a.last_checked_at || new Date().toISOString(),
+          status: a.status || 'Active',
+          app: a.app || 'Revit Tools'
+        }));
+
+    const entry = {
+      ...existing,
+      allowed_modules: lic.allowed_modules || existing.allowed_modules || ['MEP-ALL'],
+      plan_name: lic.plan_name || lic.product_name || existing.plan_name || 'Gói Bản Quyền DoanSon Hub',
+      expiry_date: lic.expiry_date || existing.expiry_date || new Date(Date.now() + 365 * 86400000).toISOString(),
+      max_accounts: slots,
+      max_machines: slots,
+      status: lic.status || existing.status || 'active',
+      registered_accounts: this.mergeRegisteredAccounts(existing.registered_accounts, localRegs, lic._vault_synced_at),
+      updated_at: new Date().toISOString()
+    };
+    if (Array.isArray(lic.blocked_machines)) entry.blocked_machines = lic.blocked_machines;
+
+    // Thông tin chủ sở hữu / đơn hàng (trước đây chỉ nằm trong localStorage → mất khi đổi máy, xóa cache)
+    const metaFields = ['user_id', 'user_name', 'user_email', 'company', 'product_id', 'product_name',
+      'order_id', 'order_code', 'subscription_type', 'start_date', 'note', 'download_url', 'version'];
+    metaFields.forEach(f => {
+      if (lic[f] !== undefined && lic[f] !== null && lic[f] !== '') entry[f] = lic[f];
+    });
+    return entry;
+  }
+
+  /**
    * ĐỒNG BỘ HÀNG LOẠT (ATOMIC 1 COMMIT) LICENSES VAULT LÊN GITHUB
-   * Gom toàn bộ các yêu cầu xóa và cập nhật vào 1 commit duy nhất
+   * - Chỉ ghi các license được yêu cầu (updatedLicensesList) và xóa các key trong deletedKeysList.
+   *   KHÔNG còn ghi đè toàn bộ vault bằng dữ liệu cũ trong localStorage.
+   * - Đọc thất bại / giải mã lỗi → DỪNG, không bao giờ ghi đè vault bằng {}.
+   * - Xung đột SHA (409/422 do MyWork / Revit add-in ghi cùng lúc) → đọc lại & áp dụng lại, thử tối đa 5 lần.
    */
   async syncLicensesVaultBatchToGitHub(updatedLicensesList = [], deletedKeysList = []) {
     const { owner, repo, token } = this.GITHUB_CONFIG;
     if (!token) return { success: false, message: 'Chưa cấu hình GitHub Token' };
 
-    try {
-      const pathInRepo = 'revit-store-hub/data/licenses_vault.json';
-      const apiUrl = `https://api.github.com/repos/${owner}/${repo}/contents/${pathInRepo}`;
-      let sha = null;
-      let vault = {};
+    const pathInRepo = 'revit-store-hub/data/licenses_vault.json';
+    const apiUrl = `${this.GH_PROXY}/contents/${pathInRepo}`;
+    const norm = (k) => String(k || '').trim().toUpperCase();
+    const delSet = new Set((deletedKeysList || []).map(norm).filter(Boolean));
+    const updates = (updatedLicensesList || []).filter(l => l && l.license_key && !delSet.has(norm(l.license_key)));
 
+    if (delSet.size === 0 && updates.length === 0) return { success: true, vault: null, noop: true };
+    // Chỉ Admin được ghi kho giấy phép (Worker cũng chặn). Trình duyệt khách bỏ qua —
+    // license của đơn đã thanh toán sẽ được trình duyệt Admin tự đưa vào vault khi đối soát đơn hàng.
+    if (!this.isAdminSession()) return { success: true, skipped: true };
+
+    const encodeB64 = (str) => {
+      const bytes = new TextEncoder().encode(str);
+      let binary = '';
+      for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+      return btoa(binary);
+    };
+    const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+    const opDesc = `Batch update (${delSet.size} deleted, ${updates.length} updated)`;
+    const MAX_ATTEMPTS = 5;
+    let lastError = '';
+
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
       try {
+        // 1. Đọc bản mới nhất trên server
         const getRes = await fetch(apiUrl + `?ref=main&t=${Date.now()}`, {
-          headers: {
-            'Authorization': `token ${token}`
-          }
+          headers: { 'Authorization': `Bearer ${this.authToken()}` },
+          cache: 'no-store'
         });
-        if (getRes.ok) {
+        let sha = null;
+        let vault = {};
+        if (getRes.status === 404) {
+          vault = {};
+        } else if (!getRes.ok) {
+          lastError = `Không đọc được vault từ GitHub (HTTP ${getRes.status})`;
+          if (getRes.status === 403 || getRes.status === 429 || getRes.status >= 500) {
+            await sleep(1500 * attempt);
+            continue;
+          }
+          break;
+        } else {
           const fileData = await getRes.json();
           sha = fileData.sha;
           const decoded = this.decodeGitHubContent(fileData);
-          if (decoded && typeof decoded === 'object') {
-            vault = decoded;
+          if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) {
+            lastError = 'Giải mã vault trên GitHub thất bại — dừng để tránh ghi đè mất dữ liệu';
+            break;
           }
+          vault = decoded;
         }
-      } catch (e) {
-        console.warn('Could not fetch existing licenses_vault from GitHub:', e);
-      }
 
-      // 1. Áp dụng toàn bộ danh sách xóa trong đợt gom (Batch deletions)
-      const delSet = new Set((deletedKeysList || []).map(k => String(k).trim().toUpperCase()));
-      for (const delKey of delSet) {
-        delete vault[delKey];
-      }
+        // 2. Áp dụng xóa
+        for (const k of delSet) delete vault[k];
 
-      // 2. Cập nhật các license đang có sẵn trong vault trên server với thông tin mới từ local
-      const allLicenses = this.getLicenses();
-      for (const key of Object.keys(vault)) {
-        if (delSet.has(key)) continue;
-        const matchedLocal = allLicenses.find(l => l.license_key && l.license_key.trim().toUpperCase() === key);
-        if (matchedLocal) {
-          const existing = vault[key] || {};
-          const licSlots = Number(matchedLocal.max_machines || matchedLocal.max_accounts || existing.max_machines || existing.max_accounts || 3);
-          vault[key] = {
-            ...existing,
-            allowed_modules: matchedLocal.allowed_modules || existing.allowed_modules || ['MEP-ALL'],
-            plan_name: matchedLocal.plan_name || existing.plan_name || 'Gói Bản Quyền DoanSon Hub',
-            expiry_date: matchedLocal.expiry_date || existing.expiry_date,
-            max_accounts: licSlots,
-            max_machines: licSlots,
-            status: matchedLocal.status || existing.status || 'active',
-            updated_at: new Date().toISOString()
-          };
+        // 3. Áp dụng cập nhật (chỉ license được yêu cầu)
+        for (const lic of updates) {
+          const key = norm(lic.license_key);
+          vault[key] = this.buildVaultEntry(vault[key], lic);
         }
-      }
 
-      // 2.1 Đảm bảo tất cả các license hợp lệ đang tồn tại trong hệ thống (bao gồm từ đơn hàng đã thanh toán) đều được đưa vào vault
-      for (const lic of allLicenses) {
-        if (!lic || !lic.license_key) continue;
-        const key = lic.license_key.trim().toUpperCase();
-        if (delSet.has(key)) continue;
-        if (this.batchSync && this.batchSync.isLicenseDeleted(key)) continue;
-        if (!vault[key]) {
-          const licSlots = Number(lic.max_machines || lic.max_accounts || 2);
-          vault[key] = {
-            allowed_modules: lic.allowed_modules || ['MEP-ALL'],
-            plan_name: lic.plan_name || lic.product_name || 'Gói Bản Quyền DoanSon Hub',
-            expiry_date: lic.expiry_date || new Date(Date.now() + 365 * 86400000).toISOString(),
-            max_accounts: licSlots,
-            max_machines: licSlots,
-            status: lic.status || 'active',
-            registered_accounts: lic.registered_accounts || [],
-            activations: lic.activations || [],
-            updated_at: new Date().toISOString()
-          };
-        }
-      }
+        // 4. Ghi lên GitHub kèm SHA (optimistic lock)
+        const jsonStr = JSON.stringify(vault, null, 2);
+        const base64Content = encodeB64(jsonStr);
+        const putBody = { message: `Admin atomic sync licenses vault: ${opDesc}`, content: base64Content, branch: 'main' };
+        if (sha) putBody.sha = sha;
 
-      // 3. Áp dụng danh sách cập nhật trực tiếp (cho phép thêm license mới hoặc cập nhật thiết bị)
-      (updatedLicensesList || []).forEach(updatedLicense => {
-        if (!updatedLicense || !updatedLicense.license_key) return;
-        const key = updatedLicense.license_key.trim().toUpperCase();
-        if (delSet.has(key)) return;
-        const existing = vault[key] || {};
-
-        const regAccounts = (updatedLicense.registered_accounts !== undefined)
-          ? updatedLicense.registered_accounts
-          : (updatedLicense.activations || []).map(a => ({
-              username: a.username || updatedLicense.user_name || 'user',
-              fullName: a.machine_name || 'PC-Workstation',
-              machineId: a.machine_id,
-              registeredAt: a.registered_at || new Date().toISOString(),
-              lastActive: a.last_checked_at || new Date().toISOString(),
-              status: a.status || 'Active',
-              app: a.app || 'Revit Tools'
-            }));
-
-        const upSlots = Number(updatedLicense.max_machines || updatedLicense.max_accounts || existing.max_machines || existing.max_accounts || 3);
-        vault[key] = {
-          ...existing,
-          allowed_modules: updatedLicense.allowed_modules || existing.allowed_modules || ['MEP-ALL'],
-          plan_name: updatedLicense.plan_name || existing.plan_name,
-          expiry_date: updatedLicense.expiry_date || existing.expiry_date,
-          max_accounts: upSlots,
-          max_machines: upSlots,
-          status: updatedLicense.status || existing.status || 'active',
-          registered_accounts: regAccounts,
-          updated_at: new Date().toISOString()
-        };
-      });
-
-      // 4. Commit lên GitHub chỉ trong 1 lần duy nhất (Atomic Commit)
-      const jsonStr = JSON.stringify(vault, null, 2);
-      const utf8Bytes = new TextEncoder().encode(jsonStr);
-      let binary = '';
-      for (let i = 0; i < utf8Bytes.length; i++) {
-        binary += String.fromCharCode(utf8Bytes[i]);
-      }
-      const base64Content = btoa(binary);
-
-      const opDesc = `Batch update (${delSet.size} deleted, ${(updatedLicensesList || []).length} updated)`;
-      const putBody = {
-        message: `Admin atomic sync licenses vault: ${opDesc}`,
-        content: base64Content,
-        branch: 'main'
-      };
-      if (sha) putBody.sha = sha;
-
-      const putRes = await fetch(apiUrl, {
-        method: 'PUT',
-        headers: {
-          'Authorization': `token ${token}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify(putBody)
-      });
-
-      // Also try committing to root data/licenses_vault.json if path exists
-      try {
-        const rootPath = 'data/licenses_vault.json';
-        const rootApiUrl = `https://api.github.com/repos/${owner}/${repo}/contents/${rootPath}`;
-        let rootSha = null;
-        const rootGet = await fetch(rootApiUrl + `?ref=main&t=${Date.now()}`, {
-          headers: { 'Authorization': `token ${token}` }
+        const putRes = await fetch(apiUrl, {
+          method: 'PUT',
+          headers: { 'Authorization': `Bearer ${this.authToken()}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify(putBody)
         });
-        if (rootGet.ok) {
-          const rd = await rootGet.json();
-          rootSha = rd.sha;
-          await fetch(rootApiUrl, {
-            method: 'PUT',
-            headers: {
-              'Authorization': `token ${token}`,
-              'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({
-              message: `Admin atomic sync licenses vault to root: ${opDesc}`,
-              content: base64Content,
-              branch: 'main',
-              sha: rootSha
-            })
-          });
-        }
-      } catch (errRoot) {}
 
-      localStorage.setItem('revit_licenses_vault', jsonStr);
-      return { success: putRes.ok, vault };
-    } catch (err) {
-      console.error('Error batch syncing licenses vault to GitHub:', err);
-      return { success: false, error: err.message };
+        if (putRes.ok) {
+          localStorage.setItem('revit_licenses_vault', jsonStr);
+          // Đánh dấu thời điểm đồng bộ cho các license vừa ghi
+          const syncedAt = new Date().toISOString();
+          const stored = this.get('licenses') || [];
+          let changed = false;
+          stored.forEach(l => {
+            if (l && l.license_key && updates.some(u => norm(u.license_key) === norm(l.license_key))) {
+              l._vault_synced_at = syncedAt;
+              const v = vault[norm(l.license_key)];
+              if (v && Array.isArray(v.registered_accounts)) l.registered_accounts = v.registered_accounts;
+              changed = true;
+            }
+          });
+          if (changed) this.save('licenses', stored);
+
+          // (Đã bỏ bản sao công khai data/licenses_vault.json — vault chỉ nằm trong repo riêng tư)
+
+          return { success: true, vault };
+        }
+
+        lastError = `GitHub từ chối ghi (HTTP ${putRes.status})`;
+        if (putRes.status === 409 || putRes.status === 422) {
+          // Có chương trình khác vừa ghi → đọc lại và áp dụng lại
+          console.warn(`[Vault Sync] Xung đột SHA lần ${attempt}, đang thử lại...`);
+          await sleep(400 * attempt + Math.random() * 600);
+          continue;
+        }
+        if (putRes.status === 403 || putRes.status === 429 || putRes.status >= 500) {
+          await sleep(1500 * attempt);
+          continue;
+        }
+        break;
+      } catch (err) {
+        lastError = err.message;
+        await sleep(800 * attempt);
+      }
     }
+
+    console.error('[Vault Sync] Đồng bộ licenses vault thất bại:', lastError);
+    return { success: false, message: lastError || 'Đồng bộ vault thất bại' };
   }
 
   /**

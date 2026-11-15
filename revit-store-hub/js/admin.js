@@ -48,11 +48,12 @@ class AdminPanel {
       return;
     }
 
-    if (!this._hasFetchedInitialOrders && window.dataStore && typeof window.dataStore.fetchRemoteOrders === 'function') {
+    if (!this._hasFetchedInitialOrders && window.dataStore) {
       this._hasFetchedInitialOrders = true;
       Promise.all([
-        window.dataStore.fetchRemoteOrders(),
-        window.dataStore.fetchRemoteCustomRequests ? window.dataStore.fetchRemoteCustomRequests() : Promise.resolve()
+        typeof window.dataStore.fetchRemoteOrders === 'function' ? window.dataStore.fetchRemoteOrders() : Promise.resolve(),
+        typeof window.dataStore.fetchRemoteCustomRequests === 'function' ? window.dataStore.fetchRemoteCustomRequests() : Promise.resolve(),
+        typeof window.dataStore.fetchRemoteLicensesVault === 'function' ? window.dataStore.fetchRemoteLicensesVault() : Promise.resolve()
       ]).then(() => {
         this.render();
       }).catch(() => {});
@@ -915,7 +916,8 @@ class AdminPanel {
     });
 
     this.closeManualLicenseModal();
-    try { if (window.dataStore && typeof window.dataStore.syncLicensesVaultToGitHub === 'function') { window.dataStore.syncLicensesVaultToGitHub(newLic); } } catch(e){} 
+    // createManualLicense() đã đưa license vào hàng đợi đồng bộ (có thử lại khi xung đột).
+    // Không gọi ghi GitHub trực tiếp thêm lần nữa — 2 lượt ghi song song từ cùng 1 trình duyệt gây xung đột SHA.
     alert(`🎉 ĐÃ CẤP GIẤY PHÉP THÀNH CÔNG!\n\n• Mã License Key: ${newLic.license_key}\n• Gói Module: ${planName}\n• Khách hàng: ${newLic.user_name} (${newLic.user_email})\n• Số máy trạm: ${newLic.max_machines} máy\n• Hạn dùng: ${new Date(newLic.expiry_date).toLocaleDateString('vi-VN')}`);
     this.render();
   }

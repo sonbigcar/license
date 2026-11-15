@@ -5,6 +5,8 @@
  * ==============================================================================
  */
 
+import { handleV2, readSession } from './v2.js';
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -16,6 +18,11 @@ export default {
       'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
       'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-payos-signature, x-client-id, x-api-key',
     };
+
+    // API v2: cổng duy nhất được phép đọc/ghi GitHub (token chỉ nằm trên Worker)
+    if (path.startsWith('/api/v2/')) {
+      return handleV2(request, env);
+    }
 
     if (request.method === 'OPTIONS') {
       return new Response(null, { headers: corsHeaders });
@@ -323,6 +330,9 @@ export default {
       // ------------------------------------------------------------------------
       // 4.5 ENDPOINT: ĐỒNG BỘ MODULE CỦA KEY TỪ ADMIN WEBSITE
       // ------------------------------------------------------------------------
+      if ((path === '/api/v1/license/sync') && !(((await readSession(request, env)) || {}).role === 'admin')) {
+        return new Response(JSON.stringify({ success: false, message: 'Cần đăng nhập Admin' }), { status: 401, headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+      }
       if (path === '/api/v1/license/sync' && request.method === 'POST') {
         const body = await request.json().catch(() => ({}));
         const key = (body.license_key || body.LicenseKey || '').trim().toUpperCase();
@@ -353,6 +363,9 @@ export default {
       // ------------------------------------------------------------------------
       // 4.6 ENDPOINT: XÓA GIẤY PHÉP TỪ ADMIN WEBSITE
       // ------------------------------------------------------------------------
+      if ((path === '/api/v1/license/delete') && !(((await readSession(request, env)) || {}).role === 'admin')) {
+        return new Response(JSON.stringify({ success: false, message: 'Cần đăng nhập Admin' }), { status: 401, headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+      }
       if (path === '/api/v1/license/delete' && (request.method === 'POST' || request.method === 'DELETE')) {
         const body = await request.json().catch(() => ({}));
         const key = (body.license_key || body.LicenseKey || '').trim().toUpperCase();
@@ -370,6 +383,9 @@ export default {
       // ------------------------------------------------------------------------
       // 4.65 ENDPOINT: XÓA HÀNG LOẠT NHIỀU GIẤY PHÉP (BATCH DELETE)
       // ------------------------------------------------------------------------
+      if ((path === '/api/v1/license/batch-delete') && !(((await readSession(request, env)) || {}).role === 'admin')) {
+        return new Response(JSON.stringify({ success: false, message: 'Cần đăng nhập Admin' }), { status: 401, headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+      }
       if (path === '/api/v1/license/batch-delete' && (request.method === 'POST' || request.method === 'DELETE')) {
         const body = await request.json().catch(() => ({}));
         const keys = Array.isArray(body.license_keys) ? body.license_keys : (body.keys || []);

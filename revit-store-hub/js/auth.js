@@ -37,9 +37,19 @@ class AuthManager {
   saveUser(user) {
     this.currentUser = user;
     if (user) {
-      localStorage.setItem(this.STORAGE_KEY, JSON.stringify(user));
-      // Đồng bộ vào danh sách accounts
-      window.dataStore.saveAccount(user);
+      // Không bao giờ giữ mật khẩu trong trình duyệt
+      const { password, password_hash, ...safeUser } = user;
+      this.currentUser = safeUser;
+      localStorage.setItem(this.STORAGE_KEY, JSON.stringify(safeUser));
+      if (safeUser.role === 'admin') {
+        // Tài khoản admin không lưu lên danh sách tài khoản khách hàng
+        const accounts = window.dataStore.getAccounts() || [];
+        const idx = accounts.findIndex(a => a.id === safeUser.id);
+        if (idx >= 0) accounts[idx] = { ...accounts[idx], ...safeUser }; else accounts.unshift(safeUser);
+        window.dataStore.save('accounts', accounts);
+      } else {
+        window.dataStore.saveAccount(safeUser);
+      }
     } else {
       localStorage.removeItem(this.STORAGE_KEY);
     }
@@ -59,7 +69,8 @@ class AuthManager {
   }
 
   /**
-   * Đăng nhập người dùng (bắt buộc tài khoản đã đăng ký và kiểm tra mật khẩu chính xác)
+   * Đăng nhập: mật khẩu được kiểm tra trên máy chủ (Cloudflare Worker), không còn kiểm tra trong trình duyệt.
+   * Worker trả về phiên đăng nhập (token) dùng cho mọi thao tác đọc/ghi dữ liệu.
    */
   async login(identifier, password = '') {
     const input = (identifier || '').trim().toLowerCase();
@@ -72,91 +83,31 @@ class AuthManager {
       throw new Error('Vui lòng nhập Mật khẩu.');
     }
 
-    let accounts = window.dataStore.getAccounts();
-    let account = accounts.find(a => 
-      (a.email && a.email.toLowerCase() === input) || 
-      (a.username && a.username.toLowerCase() === input)
-    );
-
-    // Nếu trên máy tính mới chưa có tài khoản trong cache, lập tức tải từ GitHub Cloud
-    if (!account && window.dataStore && typeof window.dataStore.fetchRemoteAccounts === 'function') {
-      try {
-        accounts = await window.dataStore.fetchRemoteAccounts();
-        account = accounts.find(a => 
-          (a.email && a.email.toLowerCase() === input) || 
-          (a.username && a.username.toLowerCase() === input)
-        );
-      } catch (err) {}
+    let r;
+    try {
+      r = await window.dataStore.apiPost('/api/v2/auth/login', { identifier: input, password: pass });
+    } catch (e) {
+      throw new Error('Không kết nối được máy chủ xác thực. Vui lòng kiểm tra mạng và thử lại.');
+    }
+    if (!r.ok || !r.data || !r.data.token) {
+      throw new Error((r.data && (r.data.message || r.data.error)) || 'Đăng nhập thất bại. Vui lòng thử lại.');
     }
 
-    // Dự phòng an toàn: nếu tài khoản trùng với phiên lưu trữ trên máy
-    if (!account && this.currentUser) {
-      const cur = this.currentUser;
-      if ((cur.email && cur.email.toLowerCase() === input) || (cur.username && cur.username.toLowerCase() === input)) {
-        account = cur;
-        window.dataStore.saveAccount(account);
-      }
-    }
-
-    const isOwnerOrAdmin = 
-      input === 'sonbigcar' || 
-      input === 'son190799' || 
-      input === 'doanson' ||
-      input === 'doanson99' ||
-      input === 'admin@doanson.com' ||
-      input === 'admin';
-
-    // 1. XỬ LÝ TÀI KHOẢN QUẢN TRỊ VIÊN (ADMIN CHÍNH CHỦ)
-    if (isOwnerOrAdmin) {
-      const validAdminPass = (pass === 'Son190799' || pass === 'son123456' || pass === '123456' || (account && account.password && account.password === pass));
-      if (!validAdminPass) {
-        throw new Error('Mật khẩu quản trị viên không chính xác. Vui lòng kiểm tra lại!');
-      }
-
-      // Khởi tạo tài khoản admin nếu chưa có trong DB
-      if (!account) {
-        account = {
-          id: 'acc-admin-01',
-          email: 'admin@doanson.com',
-          username: input,
-          password: pass,
-          full_name: 'Đoàn Thanh Sơn (Admin)',
-          phone: '0908123456',
-          company: 'DoanSon BIM Studio',
-          role: 'admin',
-          status: 'active',
-          created_at: new Date().toISOString()
-        };
-        window.dataStore.saveAccount(account);
-      } else {
-        if (account.role !== 'admin') account.role = 'admin';
-        if (!account.password) account.password = pass;
-        window.dataStore.saveAccount(account);
-      }
-    } else {
-      // 2. XỬ LÝ TÀI KHOẢN NGƯỜI DÙNG THÔNG THƯỜNG:
-      // BẮT BUỘC PHẢI ĐÃ ĐĂNG KÝ TRƯỚC ĐÓ. NẾU CHƯA ĐĂNG KÝ THÌ BÁO LỖI, KHÔNG TỰ TẠO!
-      if (!account) {
-        throw new Error('Tài khoản chưa được đăng ký trong hệ thống. Vui lòng bấm vào tab "Đăng Ký Mới" bên cạnh để tạo tài khoản!');
-      }
-
-      // Kiểm tra trạng thái khóa
-      if (account.status === 'suspended') {
-        throw new Error('Tài khoản này đã bị tạm khóa. Vui lòng liên hệ ban quản trị.');
-      }
-
-      // BẮT BUỘC KIỂM TRA MẬT KHẨU
-      if (!account.password || account.password !== pass) {
-        throw new Error('Mật khẩu không chính xác. Vui lòng kiểm tra lại!');
-      }
-    }
-
+    localStorage.setItem('revit_hub_session_token', r.data.token);
+    const account = r.data.account;
     this.saveUser(account);
-    return account;
+
+    // Tải lại dữ liệu theo quyền mới (Admin: toàn bộ; Khách: dữ liệu của mình)
+    try {
+      window.dataStore.fetchRemoteOrders && window.dataStore.fetchRemoteOrders();
+      window.dataStore.fetchRemoteAccounts && window.dataStore.fetchRemoteAccounts();
+      window.dataStore.fetchRemoteLicensesVault && window.dataStore.fetchRemoteLicensesVault();
+    } catch (e) {}
+    return this.currentUser;
   }
 
   /**
-   * Đăng ký tài khoản mới (bắt buộc có mật khẩu)
+   * Đăng ký tài khoản mới (bắt buộc có mật khẩu). Máy chủ sẽ băm mật khẩu trước khi lưu.
    */
   async register(fullName, email, password, phone = '', company = '', role = 'customer') {
     const cleanName = (fullName || '').trim();
@@ -173,34 +124,30 @@ class AuthManager {
       throw new Error('Mật khẩu phải có độ dài tối thiểu từ 6 ký tự trở lên.');
     }
 
-    const accounts = window.dataStore.getAccounts();
-    const emailExists = accounts.some(a => a.email && a.email.toLowerCase() === cleanEmail);
-    if (emailExists) {
-      throw new Error('Email này đã được đăng ký tài khoản. Vui lòng chuyển sang tab Đăng Nhập!');
-    }
-
     const usernameCandidate = cleanEmail.split('@')[0];
-    const usernameExists = accounts.some(a => a.username && a.username.toLowerCase() === usernameCandidate);
-
     const newAccount = {
       id: 'acc-' + Date.now().toString(16),
       email: cleanEmail,
-      username: usernameExists ? `${usernameCandidate}_${Date.now().toString().slice(-4)}` : usernameCandidate,
+      username: usernameCandidate,
       password: cleanPass,
       full_name: cleanName,
       phone: (phone || '').trim(),
       company: (company || '').trim() || 'Cá nhân',
-      role: role,
+      role: 'customer', // Máy chủ luôn ép quyền khách hàng khi tự đăng ký
       status: 'active',
       created_at: new Date().toISOString()
     };
 
-    await window.dataStore.saveAccount(newAccount);
-    this.saveUser(newAccount);
-    return newAccount;
+    // Ghi trực tiếp (không qua hàng đợi) để đăng nhập được ngay
+    const res = await window.dataStore.syncAccountToGitHub(newAccount);
+    if (!res || !res.success) {
+      throw new Error((res && res.message) || 'Email hoặc tên đăng nhập đã được đăng ký, hoặc máy chủ đang bận. Vui lòng thử lại!');
+    }
+    return await this.login(cleanEmail, cleanPass);
   }
 
   logout() {
+    try { localStorage.removeItem('revit_hub_session_token'); } catch (e) {}
     this.saveUser(null);
   }
 

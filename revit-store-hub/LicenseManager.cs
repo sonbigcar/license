@@ -30,16 +30,14 @@ namespace MyRevitAddin
         private const string VAULT_FILE = "licenses_vault.dat";
         private const string OLD_LICENSE_FILE = "license.dat";
 
-        // Cấu hình kho GitHub quản lý giấy phép trung tâm (đồng bộ trực tiếp với https://doanson.com/revit-store-hub/)
-        private const string GH_OWNER = "sonbigcar";
-        private const string GH_REPO = "license";
-        private const string GH_VAULT_PATH = "revit-store-hub/data/licenses_vault.json";
-        private static readonly string GH_TOKEN = "ghp_" + "LwWLDaCo6j" + "UEdtW53G8az" + "1LuqWdfZF2joNh0";
+        // Máy chủ bản quyền trung tâm (Cloudflare Worker API v2). Add-in KHÔNG còn giữ token GitHub:
+        // mọi kiểm tra / kích hoạt / gỡ máy đều đi qua máy chủ, máy chủ ghi vào kho dữ liệu riêng tư.
+        private const string LICENSE_API = "https://revit-store-api.revit-store-hub.workers.dev";
 
         private static readonly string[] API_BASE_URLS = new[]
         {
             "http://127.0.0.1:3000",
-            "https://revit-store-api.polydactyl-wormhole.workers.dev",
+            "https://revit-store-api.revit-store-hub.workers.dev",
             "https://doanson.com/revit-store-hub"
         };
 
@@ -321,30 +319,14 @@ namespace MyRevitAddin
 
                 _lastOnlineCheckTime = DateTime.Now;
 
-                using (var client = new HttpClient())
+                // Lấy trạng thái key mới nhất từ máy chủ (mất mạng → bỏ qua, cho chạy offline như trước)
+                var apiRes = PostLicenseApi("/api/v2/license/get", new { license_key = key }, 5, out int apiStatus);
+                JObject entry = (apiStatus == 200 && apiRes != null) ? apiRes["entry"] as JObject : null;
                 {
-                    client.Timeout = TimeSpan.FromSeconds(5);
-                    client.DefaultRequestHeaders.Add("User-Agent", "Revit-Store-Hub");
-                    client.DefaultRequestHeaders.Add("Accept", "application/vnd.github.v3+json");
-                    client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("token", GH_TOKEN);
-
-                    string apiUrl = $"https://api.github.com/repos/{GH_OWNER}/{GH_REPO}/contents/{GH_VAULT_PATH}?t={DateTime.UtcNow.Ticks}";
-                    var getRes = client.GetAsync(apiUrl).Result;
-                    if (getRes.IsSuccessStatusCode)
                     {
-                        string fileJson = getRes.Content.ReadAsStringAsync().Result;
-                        dynamic fileObj = JsonConvert.DeserializeObject(fileJson);
-                        string contentBase64 = ((string)fileObj.content).Replace("\n", "").Replace("\r", "").Trim();
-                        byte[] jsonBytes = Convert.FromBase64String(contentBase64);
-                        string vaultRaw = Encoding.UTF8.GetString(jsonBytes);
-                        var vaultDict = JsonConvert.DeserializeObject<Dictionary<string, JObject>>(vaultRaw);
-
-                        if (vaultDict != null)
                         {
-                            string matchedKey = vaultDict.Keys.FirstOrDefault(k => string.Equals(k, key, StringComparison.OrdinalIgnoreCase));
-                            if (matchedKey != null)
+                            if (entry != null)
                             {
-                                var entry = vaultDict[matchedKey];
                                 string status = (string)(entry["status"] ?? "active");
                                 bool isActive = entry["is_active"] == null || (bool)entry["is_active"];
 
@@ -729,260 +711,150 @@ namespace MyRevitAddin
 
             try
             {
-                using (var client = new HttpClient())
+                // Máy chủ (Worker) tự kiểm tra: key tồn tại, bị khóa, hết hạn, máy bị chặn, vượt số máy — rồi ghi nhận máy trạm.
+                var payload = new
                 {
-                    client.Timeout = TimeSpan.FromSeconds(8);
-                    client.DefaultRequestHeaders.Add("User-Agent", "Revit-Store-Hub");
-                    client.DefaultRequestHeaders.Add("Accept", "application/vnd.github.v3+json");
-                    client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("token", GH_TOKEN);
+                    license_key = trimmedKey,
+                    mode = "revit",
+                    machine_id = MACHINE_ID,
+                    machine_name = Environment.MachineName,
+                    username = Environment.UserName,
+                    full_name = Environment.UserName,
+                    revit_version = "2025",
+                    os_info = "Windows",
+                    app = "Revit Add-in"
+                };
 
-                    string apiUrl = $"https://api.github.com/repos/{GH_OWNER}/{GH_REPO}/contents/{GH_VAULT_PATH}?t={DateTime.UtcNow.Ticks}";
-                    var getRes = client.GetAsync(apiUrl).Result;
-                    if (!getRes.IsSuccessStatusCode)
+                var res = PostLicenseApi("/api/v2/license/register", payload, 8, out int httpStatus);
+                if (res == null) return null; // Mất mạng → thử các máy chủ dự phòng
+
+                string code = (string)(res["code"] ?? "");
+                JObject entry = res["entry"] as JObject;
+
+                if (code == "KEY_NOT_FOUND" || httpStatus == 404)
+                {
+                    return null; // Không có key này trên server
+                }
+
+                if (code == "KEY_LOCKED")
+                {
+                    string status = entry != null ? (string)(entry["status"] ?? "locked") : "locked";
+                    return new ActivationResult
                     {
-                        return null;
+                        Success = false,
+                        Message = "⛔ TÀI KHOẢN / MÃ BẢN QUYỀN NÀY ĐÃ BỊ TẠM KHÓA TRÊN HỆ THỐNG!\n\n" +
+                                  "Mã key: " + trimmedKey + "\n" +
+                                  "Trạng thái: " + status.ToUpperInvariant() + "\n\n" +
+                                  "👉 Vui lòng truy cập website https://doanson.com/revit-store-hub/ hoặc liên hệ Admin Doan Son để được hỗ trợ mở khóa."
+                    };
+                }
+
+                if (code == "MACHINE_BLOCKED")
+                {
+                    return new ActivationResult
+                    {
+                        Success = false,
+                        Message = "⛔ MÁY TÍNH NÀY (HWID: " + MACHINE_ID + ") ĐÃ BỊ QUẢN TRỊ VIÊN CHẶN KHỎI MÃ BẢN QUYỀN NÀY!\n\n" +
+                                  "👉 Vui lòng liên hệ Admin Doan Son để được hỗ trợ mở khóa."
+                    };
+                }
+
+                if (code == "ACCOUNT_LOCKED")
+                {
+                    return new ActivationResult
+                    {
+                        Success = false,
+                        Message = "⛔ MÁY TÍNH NÀY ĐÃ BỊ KHÓA TRÊN MÃ BẢN QUYỀN NÀY!\n\n" +
+                                  "Mã máy (HWID): " + MACHINE_ID + "\n" +
+                                  "👉 Vui lòng mở khóa thiết bị trên website https://doanson.com/revit-store-hub/ hoặc liên hệ Admin Doan Son."
+                    };
+                }
+
+                if (code == "EXPIRED")
+                {
+                    DateTime expired = entry != null ? ParseExpiryDate(entry["expiry_date"], DateTime.Now) : DateTime.Now;
+                    return new ActivationResult
+                    {
+                        Success = false,
+                        Message = "Mã bản quyền này đã hết hạn vào ngày: " + expired.ToString("dd/MM/yyyy") + ".\n" +
+                                  "Vui lòng truy cập website https://doanson.com/revit-store-hub/ để gia hạn!"
+                    };
+                }
+
+                if (code == "LIMIT_EXCEEDED")
+                {
+                    int maxMachines = res["limit"] != null ? (int)res["limit"] : 0;
+                    int current = (entry != null && entry["registered_accounts"] is JArray regs) ? regs.Count : maxMachines;
+                    return new ActivationResult
+                    {
+                        Success = false,
+                        Message = $"ĐÃ VƯỢT QUÁ SỐ LƯỢNG MÁY CHO PHÉP!\n\n" +
+                                  $"• Gói của bạn cho phép tối đa: {maxMachines} máy.\n" +
+                                  $"• Hiện tại đã có {current} máy trạm đang kích hoạt key này.\n\n" +
+                                  $"👉 Vui lòng đăng nhập website https://doanson.com/revit-store-hub/\n" +
+                                  $"(Mục Quản Lý Giấy Phép & Thiết Bị) để gỡ bỏ máy tính cũ hoặc nâng cấp gói!"
+                    };
+                }
+
+                if (code != "OK" || entry == null)
+                {
+                    return new ActivationResult
+                    {
+                        Success = false,
+                        Message = (string)(res["message"] ?? ("Máy chủ bản quyền từ chối kích hoạt (mã " + httpStatus + ")."))
+                    };
+                }
+
+                string matchedKey = (string)(entry["license_key"] ?? trimmedKey);
+                DateTime expiry = ParseExpiryDate(entry["expiry_date"], DateTime.Now.AddDays(365));
+
+                // 4. Phân giải quyền Module
+                var allowedMods = new List<string>();
+                if (entry["allowed_modules"] is JArray modArr)
+                {
+                    foreach (var m in modArr)
+                    {
+                        string ms = m.ToString().Trim().ToUpperInvariant();
+                        if (!string.IsNullOrWhiteSpace(ms)) allowedMods.Add(ms);
                     }
+                }
 
-                    string fileJson = getRes.Content.ReadAsStringAsync().Result;
-                    dynamic fileObj = JsonConvert.DeserializeObject(fileJson);
-                    string sha = (string)fileObj.sha;
-                    string contentBase64 = ((string)fileObj.content).Replace("\n", "").Replace("\r", "").Trim();
+                string planName = (string)(entry["plan_name"] ?? "DS Tools");
 
-                    byte[] jsonBytes = Convert.FromBase64String(contentBase64);
-                    string vaultRaw = Encoding.UTF8.GetString(jsonBytes);
-                    var vaultDict = JsonConvert.DeserializeObject<Dictionary<string, JObject>>(vaultRaw);
-                    if (vaultDict == null) return null;
+                // Nếu gói có chứa HVAC -> tự động mở cả DUCT và PIPE
+                if (allowedMods.Any(m => m.Contains("HVAC")) || planName.ToUpperInvariant().Contains("HVAC"))
+                {
+                    if (!allowedMods.Contains(ProductCatalog.PRODUCT_DUCT)) allowedMods.Add(ProductCatalog.PRODUCT_DUCT);
+                    if (!allowedMods.Contains(ProductCatalog.PRODUCT_PIPE)) allowedMods.Add(ProductCatalog.PRODUCT_PIPE);
+                }
 
-                    string matchedKey = vaultDict.Keys.FirstOrDefault(k => string.Equals(k, trimmedKey, StringComparison.OrdinalIgnoreCase));
-                    if (matchedKey == null)
+                if (allowedMods.Count == 0)
+                {
+                    if (planName.ToUpperInvariant().Contains("VIP") || planName.ToUpperInvariant().Contains("FULL") || planName.ToUpperInvariant().Contains("ALL"))
                     {
-                        return null; // Không có key này trên server
-                    }
-
-                    var entry = vaultDict[matchedKey];
-
-                    // 1. Kiểm tra trạng thái Khóa / Tạm dừng trên hệ thống doanson.com
-                    string status = (string)(entry["status"] ?? "active");
-                    bool isActive = entry["is_active"] == null || (bool)entry["is_active"];
-                    if (string.Equals(status, "suspended", StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(status, "blocked", StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(status, "locked", StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(status, "inactive", StringComparison.OrdinalIgnoreCase) ||
-                        !isActive)
-                    {
-                        return new ActivationResult
-                        {
-                            Success = false,
-                            Message = "⛔ TÀI KHOẢN / MÃ BẢN QUYỀN NÀY ĐÃ BỊ TẠM KHÓA TRÊN HỆ THỐNG!\n\n" +
-                                      "Mã key: " + trimmedKey + "\n" +
-                                      "Trạng thái: " + status.ToUpperInvariant() + "\n\n" +
-                                      "👉 Vui lòng truy cập website https://doanson.com/revit-store-hub/ hoặc liên hệ Admin Doan Son để được hỗ trợ mở khóa."
-                        };
-                    }
-
-                    // 1.5 Kiểm tra máy tính có trong danh sách đen bị chặn không (blocked_machines)
-                    if (entry["blocked_machines"] is JArray blockedMachinesList)
-                    {
-                        foreach (var bId in blockedMachinesList)
-                        {
-                            if (string.Equals((string)bId, MACHINE_ID, StringComparison.OrdinalIgnoreCase))
-                            {
-                                return new ActivationResult
-                                {
-                                    Success = false,
-                                    Message = "⛔ MÁY TÍNH NÀY (HWID: " + MACHINE_ID + ") ĐÃ BỊ QUẢN TRỊ VIÊN CHẶN KHỎI MÃ BẢN QUYỀN NÀY!\n\n" +
-                                              "👉 Vui lòng liên hệ Admin Doan Son để được hỗ trợ mở khóa."
-                                };
-                            }
-                        }
-                    }
-
-                    // 2. Kiểm tra hạn dùng chuẩn xác
-                    DateTime expiry = ParseExpiryDate(entry["expiry_date"], DateTime.Now.AddDays(365));
-                    if (expiry > DateTime.MinValue && expiry < DateTime.Now)
-                    {
-                        return new ActivationResult
-                        {
-                            Success = false,
-                            Message = "Mã bản quyền này đã hết hạn vào ngày: " + expiry.ToString("dd/MM/yyyy") + ".\n" +
-                                      "Vui lòng truy cập website https://doanson.com/revit-store-hub/ để gia hạn!"
-                        };
-                    }
-
-                    // 3. Kiểm tra danh sách máy trạm đã kích hoạt (registered_accounts)
-                    int maxMachines = 3;
-                    if (entry["max_machines"] != null) int.TryParse(entry["max_machines"].ToString(), out maxMachines);
-                    else if (entry["max_accounts"] != null) int.TryParse(entry["max_accounts"].ToString(), out maxMachines);
-                    if (maxMachines <= 0) maxMachines = 3;
-
-                    JArray regAccounts = entry["registered_accounts"] as JArray;
-                    if (regAccounts == null)
-                    {
-                        regAccounts = new JArray();
-                        entry["registered_accounts"] = regAccounts;
-                    }
-
-                    // Tìm xem máy tính này (MACHINE_ID) đã kích hoạt trước đó chưa
-                    JObject existingDevice = null;
-                    foreach (var devItem in regAccounts)
-                    {
-                        if (devItem is JObject obj)
-                        {
-                            string mId = (string)(obj["machine_id"] ?? obj["machineId"] ?? obj["hwid"]);
-                            if (string.Equals(mId, MACHINE_ID, StringComparison.OrdinalIgnoreCase))
-                            {
-                                existingDevice = obj;
-                                break;
-                            }
-                        }
-                    }
-
-                    string nowIso = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ");
-
-                    if (existingDevice != null)
-                    {
-                        string devStatus = (string)(existingDevice["status"] ?? "Active");
-                        if (string.Equals(devStatus, "blocked", StringComparison.OrdinalIgnoreCase) ||
-                            string.Equals(devStatus, "suspended", StringComparison.OrdinalIgnoreCase))
-                        {
-                            return new ActivationResult
-                            {
-                                Success = false,
-                                Message = "⛔ MÁY TÍNH NÀY ĐÃ BỊ KHÓA TRÊN MÃ BẢN QUYỀN NÀY!\n\n" +
-                                          "Mã máy (HWID): " + MACHINE_ID + "\n" +
-                                          "👉 Vui lòng mở khóa thiết bị trên website https://doanson.com/revit-store-hub/ hoặc liên hệ Admin Doan Son."
-                            };
-                        }
-
-                        // Máy cũ kích hoạt lại -> Cập nhật thời gian hoạt động gần nhất
-                        existingDevice["lastActive"] = nowIso;
-                        existingDevice["last_checked_at"] = nowIso;
-                        existingDevice["machine_name"] = Environment.MachineName;
-                        existingDevice["name"] = Environment.MachineName;
-                        existingDevice["fullName"] = Environment.UserName;
-                        existingDevice["username"] = Environment.UserName;
-                        existingDevice["user"] = Environment.UserName;
-                        existingDevice["hwid"] = MACHINE_ID;
-                        existingDevice["machineId"] = MACHINE_ID;
-                        existingDevice["machine_id"] = MACHINE_ID;
-                        existingDevice["revit_version"] = "2025";
-                        existingDevice["os_info"] = "Windows";
-                        existingDevice["app"] = "Revit Add-in";
-                        existingDevice["status"] = "Active";
+                        allowedMods.Add(ProductCatalog.PRODUCT_ALL);
                     }
                     else
                     {
-                        // Máy mới -> Kiểm tra giới hạn số máy tối đa
-                        if (regAccounts.Count >= maxMachines)
-                        {
-                            return new ActivationResult
-                            {
-                                Success = false,
-                                Message = $"ĐÃ VƯỢT QUÁ SỐ LƯỢNG MÁY CHO PHÉP!\n\n" +
-                                          $"• Gói của bạn cho phép tối đa: {maxMachines} máy.\n" +
-                                          $"• Hiện tại đã có {regAccounts.Count} máy trạm đang kích hoạt key này.\n\n" +
-                                          $"👉 Vui lòng đăng nhập website https://doanson.com/revit-store-hub/\n" +
-                                          $"(Mục Quản Lý Giấy Phép & Thiết Bị) để gỡ bỏ máy tính cũ hoặc nâng cấp gói!"
-                            };
-                        }
-
-                        // Thêm máy mới vào danh sách quản lý trên server
-                        var newDevice = new JObject
-                        {
-                            ["machineId"] = MACHINE_ID,
-                            ["machine_id"] = MACHINE_ID,
-                            ["hwid"] = MACHINE_ID,
-                            ["machine_name"] = Environment.MachineName,
-                            ["name"] = Environment.MachineName,
-                            ["username"] = Environment.UserName,
-                            ["user"] = Environment.UserName,
-                            ["fullName"] = Environment.UserName,
-                            ["revit_version"] = "2025",
-                            ["os_info"] = "Windows",
-                            ["app"] = "Revit Add-in",
-                            ["registeredAt"] = nowIso,
-                            ["lastActive"] = nowIso,
-                            ["last_checked_at"] = nowIso,
-                            ["status"] = "Active"
-                        };
-                        regAccounts.Add(newDevice);
+                        allowedMods = DetectModulesFromKey(licenseKey);
                     }
-
-                    entry["updated_at"] = nowIso;
-
-                    // 3. Commit ngược lên GitHub để cập nhật tức thì trên website https://doanson.com/revit-store-hub/
-                    try
-                    {
-                        string updatedJson = JsonConvert.SerializeObject(vaultDict, Formatting.Indented);
-                        string updatedBase64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(updatedJson));
-
-                        var putPayload = new
-                        {
-                            message = $"Workstation [{MACHINE_ID}] registered key [{matchedKey}] via Revit Add-in",
-                            content = updatedBase64,
-                            sha = sha
-                        };
-
-                        var putContent = new StringContent(JsonConvert.SerializeObject(putPayload), Encoding.UTF8, "application/json");
-                        var putRes = client.PutAsync(apiUrl, putContent).Result;
-                        if (putRes.IsSuccessStatusCode)
-                        {
-                            Debug.WriteLine("[LicenseManager] Đồng bộ máy trạm lên GitHub Server thành công!");
-                        }
-                    }
-                    catch (Exception syncEx)
-                    {
-                        Debug.WriteLine("[LicenseManager] Lỗi đẩy GitHub sync: " + syncEx.Message);
-                    }
-
-                    // 4. Phân giải quyền Module
-                    var allowedMods = new List<string>();
-                    if (entry["allowed_modules"] is JArray modArr)
-                    {
-                        foreach (var m in modArr)
-                        {
-                            string ms = m.ToString().Trim().ToUpperInvariant();
-                            if (!string.IsNullOrWhiteSpace(ms)) allowedMods.Add(ms);
-                        }
-                    }
-
-                    string planName = (string)(entry["plan_name"] ?? "DS Tools");
-
-                    // Nếu gói có chứa HVAC -> tự động mở cả DUCT và PIPE
-                    if (allowedMods.Any(m => m.Contains("HVAC")) || planName.ToUpperInvariant().Contains("HVAC"))
-                    {
-                        if (!allowedMods.Contains(ProductCatalog.PRODUCT_DUCT)) allowedMods.Add(ProductCatalog.PRODUCT_DUCT);
-                        if (!allowedMods.Contains(ProductCatalog.PRODUCT_PIPE)) allowedMods.Add(ProductCatalog.PRODUCT_PIPE);
-                    }
-
-                    if (allowedMods.Count == 0)
-                    {
-                        if (planName.ToUpperInvariant().Contains("VIP") || planName.ToUpperInvariant().Contains("FULL") || planName.ToUpperInvariant().Contains("ALL"))
-                        {
-                            allowedMods.Add(ProductCatalog.PRODUCT_ALL);
-                        }
-                        else
-                        {
-                            allowedMods = DetectModulesFromKey(licenseKey);
-                        }
-                    }
-
-                    string token = "ONLINE_TOKEN_" + Guid.NewGuid().ToString("N");
-                    string customerName = "Kỹ Sư Doan Son";
-
-                    SaveActiveLicenseToVault(matchedKey, allowedMods, planName, customerName, token, expiry, false);
-
-                    return new ActivationResult
-                    {
-                        Success = true,
-                        Token = token,
-                        ExpiryDate = expiry,
-                        CustomerName = customerName,
-                        ProductName = planName,
-                        AllowedModules = allowedMods,
-                        Message = $"Kích hoạt thành công trên máy tính ({MACHINE_ID})!\nĐã cập nhật quản lý thiết bị trên website DoanSon Hub."
-                    };
                 }
+
+                string token = "ONLINE_TOKEN_" + Guid.NewGuid().ToString("N");
+                string customerName = (string)(entry["user_name"] ?? "Kỹ Sư Doan Son");
+
+                SaveActiveLicenseToVault(matchedKey, allowedMods, planName, customerName, token, expiry, false);
+
+                return new ActivationResult
+                {
+                    Success = true,
+                    Token = token,
+                    ExpiryDate = expiry,
+                    CustomerName = customerName,
+                    ProductName = planName,
+                    AllowedModules = allowedMods,
+                    Message = $"Kích hoạt thành công trên máy tính ({MACHINE_ID})!\nĐã cập nhật quản lý thiết bị trên website DoanSon Hub."
+                };
             }
             catch (Exception ex)
             {
@@ -990,6 +862,35 @@ namespace MyRevitAddin
             }
 
             return null;
+        }
+
+        /// <summary>
+        /// Gửi POST JSON tới máy chủ bản quyền (Cloudflare Worker API v2).
+        /// Trả về JObject phản hồi (kể cả khi lỗi 4xx), hoặc null nếu mất mạng. httpStatus = 0 khi mất mạng.
+        /// </summary>
+        private static JObject PostLicenseApi(string apiPath, object payload, int timeoutSec, out int httpStatus)
+        {
+            httpStatus = 0;
+            try
+            {
+                using (var client = new HttpClient())
+                {
+                    client.Timeout = TimeSpan.FromSeconds(timeoutSec);
+                    client.DefaultRequestHeaders.Add("User-Agent", "Revit-Store-Hub-Addin");
+                    var content = new StringContent(JsonConvert.SerializeObject(payload), Encoding.UTF8, "application/json");
+                    var res = client.PostAsync(LICENSE_API + apiPath, content).Result;
+                    httpStatus = (int)res.StatusCode;
+                    string body = res.Content.ReadAsStringAsync().Result;
+                    if (string.IsNullOrWhiteSpace(body)) return null;
+                    return JObject.Parse(body);
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("[LicenseManager] License API error: " + ex.Message);
+                httpStatus = 0;
+                return null;
+            }
         }
 
         private static List<string> DetectModulesFromKey(string licenseKey)
@@ -1445,73 +1346,11 @@ namespace MyRevitAddin
 
         private static void UnregisterWorkstationFromGitHub(string licenseKey)
         {
-            try
-            {
-                using (var client = new HttpClient())
-                {
-                    client.Timeout = TimeSpan.FromSeconds(6);
-                    client.DefaultRequestHeaders.Add("User-Agent", "Revit-Store-Hub");
-                    client.DefaultRequestHeaders.Add("Accept", "application/vnd.github.v3+json");
-                    client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("token", GH_TOKEN);
-
-                    string apiUrl = $"https://api.github.com/repos/{GH_OWNER}/{GH_REPO}/contents/{GH_VAULT_PATH}?t={DateTime.UtcNow.Ticks}";
-                    var getRes = client.GetAsync(apiUrl).Result;
-                    if (!getRes.IsSuccessStatusCode) return;
-
-                    string fileJson = getRes.Content.ReadAsStringAsync().Result;
-                    dynamic fileObj = JsonConvert.DeserializeObject(fileJson);
-                    string sha = (string)fileObj.sha;
-                    string contentBase64 = ((string)fileObj.content).Replace("\n", "").Replace("\r", "").Trim();
-
-                    byte[] jsonBytes = Convert.FromBase64String(contentBase64);
-                    string vaultRaw = Encoding.UTF8.GetString(jsonBytes);
-                    var vaultDict = JsonConvert.DeserializeObject<Dictionary<string, JObject>>(vaultRaw);
-                    if (vaultDict == null) return;
-
-                    string matchedKey = vaultDict.Keys.FirstOrDefault(k => string.Equals(k, licenseKey, StringComparison.OrdinalIgnoreCase));
-                    if (matchedKey == null) return;
-
-                    var entry = vaultDict[matchedKey];
-                    if (entry["registered_accounts"] is JArray regAccounts)
-                    {
-                        var filtered = new JArray();
-                        foreach (var devItem in regAccounts)
-                        {
-                            if (devItem is JObject obj)
-                            {
-                                string mId = (string)(obj["machine_id"] ?? obj["machineId"] ?? obj["hwid"]);
-                                if (!string.Equals(mId, MACHINE_ID, StringComparison.OrdinalIgnoreCase))
-                                {
-                                    filtered.Add(obj);
-                                }
-                            }
-                        }
-                        entry["registered_accounts"] = filtered;
-                        entry["updated_at"] = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ");
-
-                        string updatedJson = JsonConvert.SerializeObject(vaultDict, Formatting.Indented);
-                        string updatedBase64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(updatedJson));
-
-                        var putPayload = new
-                        {
-                            message = $"Workstation [{MACHINE_ID}] unregistered key [{matchedKey}] via SignOut",
-                            content = updatedBase64,
-                            sha = sha
-                        };
-
-                        var putContent = new StringContent(JsonConvert.SerializeObject(putPayload), Encoding.UTF8, "application/json");
-                        var putRes = client.PutAsync(apiUrl, putContent).Result;
-                        if (putRes.IsSuccessStatusCode)
-                        {
-                            Debug.WriteLine("[LicenseManager] Unregister workstation from GitHub succeeded.");
-                        }
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                Debug.WriteLine("[LicenseManager] UnregisterWorkstationFromGitHub error: " + ex.Message);
-            }
+            // Máy chủ chỉ gỡ đúng máy này khỏi key (không đụng tới dữ liệu khác)
+            PostLicenseApi("/api/v2/license/unregister",
+                new { license_key = (licenseKey ?? "").Trim().ToUpperInvariant(), machine_id = MACHINE_ID },
+                6, out int httpStatus);
+            Debug.WriteLine("[LicenseManager] Unregister workstation: HTTP " + httpStatus);
         }
 
         public static bool ValidateLicense(bool isSilentStartup = false)
