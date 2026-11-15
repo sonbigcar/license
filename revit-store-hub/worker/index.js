@@ -5,7 +5,7 @@
  * ==============================================================================
  */
 
-import { handleV2, readSession } from './v2.js';
+import { handleV2, readSession, handleLegacyLicense } from './v2.js';
 
 export default {
   async fetch(request, env) {
@@ -18,6 +18,14 @@ export default {
       'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
       'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-payos-signature, x-client-id, x-api-key',
     };
+
+    // Đường kích hoạt cũ (v1): trước đây chấp nhận mọi key — nay kiểm tra thật trong kho giấy phép
+    if (request.method === 'POST' && ['/api/v1/license/verify', '/api/v1/license/activate', '/api/activate', '/api/validate'].includes(path)) {
+      return handleLegacyLicense(request, env, 'activate');
+    }
+    if (request.method === 'POST' && path === '/api/v1/license/heartbeat') {
+      return handleLegacyLicense(request, env, 'heartbeat');
+    }
 
     // API v2: cổng duy nhất được phép đọc/ghi GitHub (token chỉ nằm trên Worker)
     if (path.startsWith('/api/v2/')) {

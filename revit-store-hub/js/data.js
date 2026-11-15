@@ -3215,6 +3215,10 @@ class DataStore {
       if (this.batchSync && this.batchSync.isLicenseDeleted(upper)) return false;
       // Nguồn không real-time → KHÔNG xóa gì cả (trước đây đây là nguyên nhân license mới tạo bị biến mất)
       if (!vaultIsAuthoritative) return true;
+      // License tạo gần đây nhưng CHƯA TỪNG được máy chủ xác nhận (_vault_synced_at trống) → giữ lại và đẩy lên,
+      // không coi là "đã bị xóa ở nơi khác" (vd: tạo khi phiên Admin cũ chưa đăng nhập lại sau khi chuyển sang Worker)
+      const createdAt = Date.parse(lic.start_date || lic.created_at || '') || 0;
+      if (!lic._vault_synced_at && !validVaultKeys.has(upper) && createdAt >= Date.parse('2026-11-14T00:00:00Z')) return true;
       const isPending = this.batchSync && this.batchSync.pendingLicenseUpdates && this.batchSync.pendingLicenseUpdates.has(upper);
       return validVaultKeys.has(upper) || orderLicenseKeys.has(upper) || isPending;
     });
@@ -3497,9 +3501,15 @@ class DataStore {
     const updates = (updatedLicensesList || []).filter(l => l && l.license_key && !delSet.has(norm(l.license_key)));
 
     if (delSet.size === 0 && updates.length === 0) return { success: true, vault: null, noop: true };
-    // Chỉ Admin được ghi kho giấy phép (Worker cũng chặn). Trình duyệt khách bỏ qua —
-    // license của đơn đã thanh toán sẽ được trình duyệt Admin tự đưa vào vault khi đối soát đơn hàng.
-    if (!this.isAdminSession()) return { success: true, skipped: true };
+    // Chỉ Admin được ghi kho giấy phép (Worker cũng chặn).
+    // - Khách hàng đã đăng nhập: bỏ qua (Admin sẽ đưa license của đơn đã thanh toán vào vault khi đối soát).
+    // - Chưa có phiên Admin hợp lệ: GIỮ NGUYÊN hàng đợi và báo lỗi — tuyệt đối không bỏ qua lặng lẽ
+    //   (trước đây license tạo khi phiên cũ chưa đăng nhập lại đã bị mất theo cách này).
+    const curUser = (window.authManager && window.authManager.getCurrentUser()) || null;
+    if (curUser && curUser.role !== 'admin') return { success: true, skipped: true };
+    if (!this.isAdminSession()) {
+      return { success: false, needLogin: true, message: 'Cần đăng nhập lại tài khoản Admin để lưu giấy phép lên máy chủ' };
+    }
 
     const encodeB64 = (str) => {
       const bytes = new TextEncoder().encode(str);
@@ -3525,7 +3535,9 @@ class DataStore {
         if (getRes.status === 404) {
           vault = {};
         } else if (!getRes.ok) {
-          lastError = `Không đọc được vault từ GitHub (HTTP ${getRes.status})`;
+          lastError = (getRes.status === 401 || getRes.status === 403)
+            ? 'Phiên đăng nhập Admin đã hết hạn — vui lòng đăng xuất và đăng nhập lại để lưu giấy phép'
+            : `Không đọc được vault từ máy chủ (HTTP ${getRes.status})`;
           if (getRes.status === 403 || getRes.status === 429 || getRes.status >= 500) {
             await sleep(1500 * attempt);
             continue;

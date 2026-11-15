@@ -14,6 +14,13 @@ class AuthManager {
   loadUser() {
     try {
       const user = localStorage.getItem(this.STORAGE_KEY);
+      if (user && !this.hasValidSession()) {
+        // Phiên cũ (trước khi chuyển sang máy chủ Worker) hoặc phiên đã hết hạn → bắt đăng nhập lại.
+        // Dữ liệu trong trình duyệt (license, hàng đợi đồng bộ) vẫn được giữ nguyên.
+        localStorage.removeItem(this.STORAGE_KEY);
+        localStorage.removeItem('revit_hub_session_token');
+        return null;
+      }
       if (user) {
         const parsed = JSON.parse(user);
         if (parsed && window.dataStore && typeof window.dataStore.getAccounts === 'function') {
@@ -54,6 +61,20 @@ class AuthManager {
       localStorage.removeItem(this.STORAGE_KEY);
     }
     this.notifySubscribers();
+  }
+
+  /** Phiên do máy chủ cấp còn hạn không (đọc thời hạn trong token, chữ ký vẫn do máy chủ kiểm tra) */
+  hasValidSession() {
+    try {
+      const tok = localStorage.getItem('revit_hub_session_token') || '';
+      const body = tok.split('.')[0];
+      if (!body) return false;
+      const b64 = body.replace(/-/g, '+').replace(/_/g, '/');
+      const payload = JSON.parse(atob(b64 + '==='.slice((b64.length + 3) % 4)));
+      return Boolean(payload.exp && payload.exp > Date.now() / 1000 + 60);
+    } catch (e) {
+      return false;
+    }
   }
 
   getCurrentUser() {
@@ -101,7 +122,12 @@ class AuthManager {
     try {
       window.dataStore.fetchRemoteOrders && window.dataStore.fetchRemoteOrders();
       window.dataStore.fetchRemoteAccounts && window.dataStore.fetchRemoteAccounts();
-      window.dataStore.fetchRemoteLicensesVault && window.dataStore.fetchRemoteLicensesVault();
+      // Đẩy các thay đổi đang chờ trước, rồi mới tải lại kho giấy phép (để license chưa lưu được đẩy lên máy chủ)
+      Promise.resolve(window.dataStore.flushBatchNow ? window.dataStore.flushBatchNow() : null)
+        .catch(() => {})
+        .then(() => window.dataStore.fetchRemoteLicensesVault && window.dataStore.fetchRemoteLicensesVault())
+        .then(() => (window.dataStore.hasPendingSync && window.dataStore.hasPendingSync()) ? window.dataStore.flushBatchNow() : null)
+        .catch(() => {});
     } catch (e) {}
     return this.currentUser;
   }

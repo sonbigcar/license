@@ -710,4 +710,79 @@ export async function handleV2(request, env) {
   }
 }
 
+/**
+ * ĐƯỜNG KÍCH HOẠT CŨ (v1) — add-in bản cũ và bước dự phòng của add-in mới vẫn gọi các đường này.
+ * Trước đây chúng chấp nhận MỌI key. Nay chuyển qua đúng logic kiểm tra kho giấy phép của v2,
+ * rồi trả lời theo định dạng cũ để add-in hiểu được.
+ */
+const MODULE_NAMES = {
+  'MEP-DUCT': 'Ống Gió (Duct Tools)', 'MEP-PIPE': 'Ống Nước (Pipe Tools)', 'MEP-SHEET': 'Bản Vẽ (Sheet Manager)',
+  'MEP-FIRE': 'PCCC (Fire Protection)', 'MEP-ELEC': 'Điện (Electrical Tools)', 'MEP-AI': 'Trợ Lý AI & Family',
+  'MEP-ALL': 'Toàn Bộ Công Cụ (All-in-One)'
+};
+const LEGACY_MESSAGES = {
+  KEY_NOT_FOUND: 'Mã bản quyền không tồn tại trên hệ thống DoanSon. Vui lòng kiểm tra lại hoặc liên hệ Admin.',
+  KEY_LOCKED: 'Mã bản quyền này đã bị TẠM KHÓA trên hệ thống. Vui lòng liên hệ Admin DoanSon.',
+  EXPIRED: 'Mã bản quyền này đã hết hạn. Vui lòng gia hạn tại https://doanson.com/revit-store-hub/',
+  MACHINE_BLOCKED: 'Máy tính này đã bị Quản trị viên chặn khỏi mã bản quyền.',
+  ACCOUNT_LOCKED: 'Máy tính này đã bị khóa trên mã bản quyền.',
+  LIMIT_EXCEEDED: 'Đã vượt quá số lượng máy cho phép của mã bản quyền này.'
+};
+
+export async function handleLegacyLicense(request, env, kind) {
+  const cors = corsFor(request, env);
+  const body = await request.json().catch(() => ({}));
+  const key = normKey(body.license_key || body.LicenseKey);
+  const machineId = String(body.machine_id || body.MachineId || '').trim();
+  const fail = (code, status, extra = {}) => json({
+    valid: false, Success: false, code, message: LEGACY_MESSAGES[code] || 'Không xác thực được bản quyền.', Message: LEGACY_MESSAGES[code], ...extra
+  }, status, cors);
+  if (!key) return fail('MISSING_PARAMS', 400, { message: 'Thiếu License Key' });
+
+  let r;
+  if (kind === 'heartbeat') {
+    // Chỉ kiểm tra trạng thái, không ghi
+    const sub = new Request('https://internal/api/v2/license/get', { method: 'POST', body: JSON.stringify({ license_key: key }) });
+    r = await handleV2(sub, env);
+  } else {
+    if (!machineId) return fail('MISSING_PARAMS', 400, { message: 'Thiếu mã máy (Machine ID)' });
+    const sub = new Request('https://internal/api/v2/license/register', {
+      method: 'POST',
+      body: JSON.stringify({
+        license_key: key, mode: 'revit', machine_id: machineId,
+        machine_name: body.machine_name || body.MachineName, username: body.username || body.Username,
+        full_name: body.fullName || body.full_name, revit_version: body.revit_version, os_info: body.os_info,
+        app: body.app || 'Revit Add-in'
+      })
+    });
+    r = await handleV2(sub, env);
+  }
+  const data = await r.json().catch(() => ({}));
+  const entry = data.entry;
+  if (r.status >= 500) return json({ valid: false, Success: false, code: 'SERVER_ERROR', message: data.message || 'Máy chủ bản quyền đang bận' }, 503, cors);
+  if (!entry) return fail(data.code || 'KEY_NOT_FOUND', 404);
+
+  if (kind === 'heartbeat') {
+    if (isLockedStatus(entry.status) || entry.is_locked === true) return fail('KEY_LOCKED', 403);
+    if (entry.expiry_date && Date.parse(entry.expiry_date) < Date.now()) return fail('EXPIRED', 403);
+    if (machineId && Array.isArray(entry.blocked_machines) && entry.blocked_machines.some(b => norm(b) === norm(machineId))) return fail('MACHINE_BLOCKED', 403);
+  } else if (data.code !== 'OK') {
+    return fail(data.code || 'ERROR', 403);
+  }
+
+  const mods = Array.isArray(entry.allowed_modules) ? entry.allowed_modules : [];
+  const display = entry.plan_name || mods.map(m => MODULE_NAMES[m] || m).join(' + ') || 'DS Tools';
+  const token = 'CF_TOKEN_' + b64urlFromBytes(crypto.getRandomValues(new Uint8Array(18)));
+  return json({
+    valid: true, Success: true, code: kind === 'heartbeat' ? 'HEARTBEAT_OK' : 'ACTIVATED',
+    license_key: entry.license_key, LicenseKey: entry.license_key,
+    allowed_modules: mods, AllowedModules: mods,
+    modules_display: display, ModulesDisplay: display, ProductName: display,
+    CustomerName: entry.user_name || 'Khách hàng DoanSon', customer_name: entry.user_name || 'Khách hàng DoanSon',
+    ExpiryDate: entry.expiry_date, expiry_date: entry.expiry_date,
+    max_machines: entry.max_machines, Token: token, token,
+    message: 'Kích hoạt thành công', Message: 'Kích hoạt thành công'
+  }, 200, cors);
+}
+
 export { readSession };

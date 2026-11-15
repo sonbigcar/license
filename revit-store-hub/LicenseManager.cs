@@ -322,6 +322,20 @@ namespace MyRevitAddin
                 // Lấy trạng thái key mới nhất từ máy chủ (mất mạng → bỏ qua, cho chạy offline như trước)
                 var apiRes = PostLicenseApi("/api/v2/license/get", new { license_key = key }, 5, out int apiStatus);
                 JObject entry = (apiStatus == 200 && apiRes != null) ? apiRes["entry"] as JObject : null;
+
+                // Máy chủ xác nhận RÕ RÀNG key không tồn tại (đã bị xóa / chưa từng được cấp) → hủy kích hoạt.
+                // Chỉ dựa vào mã KEY_NOT_FOUND, không dựa vào HTTP 404 chung (tránh khóa nhầm khi máy chủ lỗi cấu hình).
+                if (apiRes != null && string.Equals((string)(apiRes["code"] ?? ""), "KEY_NOT_FOUND", StringComparison.OrdinalIgnoreCase))
+                {
+                    ClearVault();
+                    LicenseCache.ClearCache();
+                    _lastOnlineCheckPassed = false;
+                    _lastOnlineLockMessage = "⛔ MÃ BẢN QUYỀN KHÔNG CÒN TỒN TẠI TRÊN HỆ THỐNG!\n\n" +
+                                             "Mã key: " + key + "\n" +
+                                             "Vui lòng kiểm tra lại mã trên website https://doanson.com/revit-store-hub/ hoặc liên hệ Admin để được cấp lại.";
+                    lockMessage = _lastOnlineLockMessage;
+                    return false;
+                }
                 {
                     {
                         {
